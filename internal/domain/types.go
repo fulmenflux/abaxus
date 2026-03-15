@@ -265,6 +265,57 @@ type PreviewRequest struct {
 	} `json:"usage"`
 }
 
+// ── Event histogram ───────────────────────────────────────────────────────────
+
+type HistogramBucket struct {
+	Date       string          `json:"date"`
+	Count      int64           `json:"count"`
+	TotalValue decimal.Decimal `json:"total_value"`
+}
+
+type HistogramResponse struct {
+	Buckets []HistogramBucket `json:"buckets"`
+}
+
+// ── Invoices ──────────────────────────────────────────────────────────────────
+
+type InvoiceSubscriptionBilling struct {
+	SubscriptionID string          `json:"subscription_id"`
+	CalculationID  string          `json:"calculation_id"`
+	Amount         decimal.Decimal `json:"amount"`
+	LineItems      []LineItem      `json:"line_items"`
+}
+
+type Invoice struct {
+	ID          string                       `json:"id"`
+	CustomerID  string                       `json:"customer_id"`
+	PeriodStart time.Time                    `json:"period_start"`
+	PeriodEnd   time.Time                    `json:"period_end"`
+	Currency    string                       `json:"currency"`
+	TotalAmount decimal.Decimal              `json:"total_amount"`
+	Status      string                       `json:"status"` // issued, void
+	Source      string                       `json:"source"` // manual, auto
+	Billings    []InvoiceSubscriptionBilling `json:"billings"`
+	CreatedAt   time.Time                    `json:"created_at"`
+}
+
+type InvoiceInput struct {
+	CustomerID      string   `json:"customer_id"`
+	SubscriptionIDs []string `json:"subscription_ids"`
+	PeriodStart     string   `json:"period_start"`
+	PeriodEnd       string   `json:"period_end"`
+	IdempotencyKey  string   `json:"idempotency_key,omitempty"`
+}
+
+type InvoiceEvent struct {
+	ID        string          `json:"id"`
+	InvoiceID string          `json:"invoice_id"`
+	Type      string          `json:"type"`   // issued, email_sent, email_viewed, payment_charged, payment_failed
+	Actor     string          `json:"actor"`  // system, user, worker
+	Metadata  json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
 // ── Customers ─────────────────────────────────────────────────────────────────
 
 type Customer struct {

@@ -40,6 +40,7 @@ type Config struct {
 	EncryptionKey    string
 	MaxBatchSize     int
 	DedupWindowHours int
+	CORSOrigins      string // comma-separated allowed origins; "*" allows all
 }
 
 // LoadConfig reads required environment variables and fails fast on missing ones.
@@ -52,6 +53,7 @@ func LoadConfig() (*Config, error) {
 		EncryptionKey:    os.Getenv("ENCRYPTION_KEY"),
 		MaxBatchSize:     EnvIntOrDefault("MAX_BATCH_SIZE", DefaultMaxBatchSize),
 		DedupWindowHours: EnvIntOrDefault("DEDUP_WINDOW_HOURS", DefaultDedupWindowHours),
+		CORSOrigins:      EnvOrDefault("CORS_ORIGINS", "http://localhost:3000"),
 	}
 
 	var missing []string

@@ -141,6 +141,41 @@ CREATE TABLE IF NOT EXISTS customer_logos (
     data         BYTEA NOT NULL,
     uploaded_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Invoices (manual and auto-generated)
+-- billings JSONB holds []InvoiceSubscriptionBilling, one entry per subscription.
+CREATE TABLE IF NOT EXISTS invoices (
+    id               TEXT PRIMARY KEY,
+    customer_id      TEXT NOT NULL,
+    period_start     TIMESTAMPTZ NOT NULL,
+    period_end       TIMESTAMPTZ NOT NULL,
+    currency         TEXT NOT NULL DEFAULT 'USD',
+    total_amount     DECIMAL(20,10) NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL DEFAULT 'issued',
+    source           TEXT NOT NULL DEFAULT 'manual',
+    billings         JSONB NOT NULL DEFAULT '[]',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    idempotency_key  TEXT UNIQUE
+);
+-- For tables created before the multi-subscription refactor:
+-- add the billings column and relax the NOT NULL on the now-unused legacy columns.
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS billings JSONB NOT NULL DEFAULT '[]';
+DO $$ BEGIN ALTER TABLE invoices ALTER COLUMN subscription_id DROP NOT NULL; EXCEPTION WHEN undefined_column THEN NULL; END $$;
+DO $$ BEGIN ALTER TABLE invoices ALTER COLUMN calculation_id  DROP NOT NULL; EXCEPTION WHEN undefined_column THEN NULL; END $$;
+CREATE INDEX IF NOT EXISTS idx_invoices_customer  ON invoices (customer_id);
+CREATE INDEX IF NOT EXISTS idx_invoices_period    ON invoices (customer_id, period_start);
+CREATE INDEX IF NOT EXISTS idx_invoices_status    ON invoices (status);
+
+-- Invoice event log (audit trail: issued, email_sent, email_viewed, payment_charged, …)
+CREATE TABLE IF NOT EXISTS invoice_events (
+    id          TEXT PRIMARY KEY,
+    invoice_id  TEXT NOT NULL,
+    type        TEXT NOT NULL,
+    actor       TEXT NOT NULL DEFAULT 'system',
+    metadata    JSONB,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_events_invoice ON invoice_events (invoice_id, created_at);
 `
 
 // Run executes all DDL migrations idempotently.

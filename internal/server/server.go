@@ -10,6 +10,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domains/customers"
 	"github.com/abaxus/abaxus-api/internal/domains/events"
 	"github.com/abaxus/abaxus-api/internal/domains/health"
+	"github.com/abaxus/abaxus-api/internal/domains/invoices"
 	domainmetrics "github.com/abaxus/abaxus-api/internal/domains/metrics"
 	"github.com/abaxus/abaxus-api/internal/domains/priceplans"
 	"github.com/abaxus/abaxus-api/internal/domains/pricing"
@@ -18,6 +19,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/adaptor"
+	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
@@ -34,6 +36,11 @@ func Build(app *container.App) *fiber.App {
 
 	mw := middleware.New(app)
 
+	fiberApp.Use(cors.New(cors.Config{
+		AllowOrigins: app.Cfg.CORSOrigins,
+		AllowHeaders: "Origin, Content-Type, Authorization, X-Request-ID",
+		AllowMethods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+	}))
 	fiberApp.Use(mw.Recovery)
 	fiberApp.Use(mw.RequestID)
 	fiberApp.Use(mw.Logging)
@@ -47,6 +54,7 @@ func Build(app *container.App) *fiber.App {
 	pricingH := pricing.New(app)
 	apiKeysH := apikeys.New(app)
 	customersH := customers.New(app)
+	invoicesH := invoices.New(app)
 
 	fiberApp.Get("/health", healthH.Live)
 	fiberApp.Get("/health/ready", healthH.Ready)
@@ -61,6 +69,7 @@ func Build(app *container.App) *fiber.App {
 	sec := v1.Group("", middleware.RequireSecret)
 
 	sec.Get("/events", eventsH.List)
+	sec.Get("/events/histogram", eventsH.Histogram)
 	sec.Post("/events/backfill", eventsH.Backfill)
 
 	sec.Post("/metrics", metricsH.Create)
@@ -92,6 +101,14 @@ func Build(app *container.App) *fiber.App {
 	sec.Post("/customers/:id/billing", customersH.ReplaceBilling)
 	sec.Put("/customers/:id/logo", customersH.UploadLogo)
 	sec.Delete("/customers/:id/logo", customersH.DeleteLogo)
+
+	sec.Post("/invoices", invoicesH.Create)
+	sec.Get("/invoices", invoicesH.List)
+	sec.Get("/invoices/:id", invoicesH.Get)
+	sec.Get("/invoices/:id/events", invoicesH.ListEvents)
+	sec.Post("/invoices/:id/send-email", invoicesH.SendEmail)
+	sec.Post("/invoices/:id/email-viewed", invoicesH.MarkEmailViewed)
+	sec.Post("/invoices/:id/charge", invoicesH.Charge)
 
 	return fiberApp
 }

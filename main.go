@@ -10,6 +10,7 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
+	"github.com/abaxus/abaxus-api/internal/domains/invoices"
 	"github.com/abaxus/abaxus-api/internal/migrations"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/abaxus/abaxus-api/internal/pgdb"
@@ -59,6 +60,7 @@ func main() {
 	// Background workers.
 	var wg sync.WaitGroup
 	worker := pgq.New(app)
+	invoiceWorker := invoices.NewWorker(app)
 
 	wg.Add(1)
 	go func() {
@@ -70,6 +72,12 @@ func main() {
 	go func() {
 		defer wg.Done()
 		worker.StartCleanup(ctx)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		invoiceWorker.Start(ctx)
 	}()
 
 	// HTTP server.

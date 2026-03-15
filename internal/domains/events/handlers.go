@@ -144,11 +144,81 @@ func (h *Handler) Backfill(c *fiber.Ctx) error {
 	return apperr.WriteJSON(c, fiber.StatusMultiStatus, domain.BatchResponse{Results: results})
 }
 
+// Histogram handles GET /v1/events/histogram.
+func (h *Handler) Histogram(c *fiber.Ctx) error {
+	fromStr := c.Query("from")
+	toStr := c.Query("to")
+	granularity := c.Query("granularity", "day")
+
+	if fromStr == "" || toStr == "" {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"from and to are required", "")
+	}
+
+	// Validate granularity before interpolating into SQL.
+	switch granularity {
+	case "day", "week", "month":
+	default:
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"granularity must be day, week, or month", "granularity")
+	}
+
+	from, err := time.Parse(time.RFC3339, fromStr)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"from must be ISO8601", "from")
+	}
+	to, err := time.Parse(time.RFC3339, toStr)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"to must be ISO8601", "to")
+	}
+
+	customerID := c.Query("customer_id")
+
+	// granularity is validated above — safe to interpolate.
+	q := fmt.Sprintf(`
+		SELECT date_trunc('%s', timestamp) AS bucket,
+		       COUNT(*)                    AS count,
+		       COALESCE(SUM(value), 0)     AS total_value
+		FROM events
+		WHERE timestamp >= $1 AND timestamp < $2
+	`, granularity)
+	args := []any{from, to}
+	if customerID != "" {
+		q += fmt.Sprintf(` AND customer_id = $%d`, len(args)+1)
+		args = append(args, customerID)
+	}
+	q += ` GROUP BY bucket ORDER BY bucket ASC`
+
+	rows, err := h.db.Query(c.UserContext(), q, args...)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
+			"Query failed", "")
+	}
+	defer rows.Close()
+
+	buckets := []domain.HistogramBucket{}
+	for rows.Next() {
+		var b domain.HistogramBucket
+		var bucket time.Time
+		if err := rows.Scan(&bucket, &b.Count, &b.TotalValue); err != nil {
+			continue
+		}
+		b.Date = bucket.Format("2006-01-02")
+		buckets = append(buckets, b)
+	}
+
+	return apperr.WriteJSON(c, fiber.StatusOK, domain.HistogramResponse{Buckets: buckets})
+}
+
 // List handles GET /v1/events.
 func (h *Handler) List(c *fiber.Ctx) error {
-	customerID := c.Query("customer_id")
-	metricKey := c.Query("metric_key")
-	cursor := c.Query("cursor")
+	customerID    := c.Query("customer_id")
+	metricKey     := c.Query("metric_key")
+	cursor        := c.Query("cursor")
+	timestampFrom := c.Query("timestamp_from")
+	timestampTo   := c.Query("timestamp_to")
 
 	limit := 50
 	if ls := c.Query("limit"); ls != "" {
@@ -172,6 +242,20 @@ func (h *Handler) List(c *fiber.Ctx) error {
 		query += fmt.Sprintf(` AND metric_key = $%d`, argIdx)
 		args = append(args, metricKey)
 		argIdx++
+	}
+	if timestampFrom != "" {
+		if ts, err := time.Parse(time.RFC3339, timestampFrom); err == nil {
+			query += fmt.Sprintf(` AND timestamp >= $%d`, argIdx)
+			args = append(args, ts)
+			argIdx++
+		}
+	}
+	if timestampTo != "" {
+		if ts, err := time.Parse(time.RFC3339, timestampTo); err == nil {
+			query += fmt.Sprintf(` AND timestamp < $%d`, argIdx)
+			args = append(args, ts)
+			argIdx++
+		}
 	}
 	if cursor != "" {
 		query += fmt.Sprintf(` AND id > $%d`, argIdx)
