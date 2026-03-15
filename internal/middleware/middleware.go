@@ -1,0 +1,127 @@
+// Package middleware provides fiber middleware: RequestID, Logging, Auth, Recovery.
+package middleware
+
+import (
+	"strconv"
+	"time"
+
+	"github.com/abaxus/abaxus-api/internal/apperr"
+	"github.com/abaxus/abaxus-api/internal/container"
+	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/httputil"
+	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/observability"
+	"github.com/gofiber/fiber/v2"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rs/zerolog"
+)
+
+const apiKeyLocalsKey = "api_key"
+
+// Middleware holds the dependencies used by the middleware layer.
+type Middleware struct {
+	db        *pgxpool.Pool
+	log       zerolog.Logger
+	metrics   *observability.Metrics
+	masterKey string
+}
+
+// New creates a Middleware from the application container.
+func New(app *container.App) *Middleware {
+	return &Middleware{
+		db:        app.DB,
+		log:       app.Log,
+		metrics:   app.Metrics,
+		masterKey: app.Cfg.APIMasterKey,
+	}
+}
+
+// RequestID injects or propagates X-Request-ID.
+func (m *Middleware) RequestID(c *fiber.Ctx) error {
+	rid := c.Get("X-Request-ID")
+	if rid == "" {
+		rid = "req_" + idgen.NewULID()
+	}
+	c.Locals("request_id", rid)
+	c.Set("X-Request-ID", rid)
+	return c.Next()
+}
+
+// Logging emits a structured access log entry after each request.
+func (m *Middleware) Logging(c *fiber.Ctx) error {
+	start := time.Now()
+	err := c.Next()
+	dur := time.Since(start)
+
+	m.log.Info().
+		Str("method", c.Method()).
+		Str("path", c.Path()).
+		Int("status", c.Response().StatusCode()).
+		Dur("duration", dur).
+		Str("request_id", apperr.RequestID(c)).
+		Msg("request")
+
+	m.metrics.APIDuration.
+		WithLabelValues(c.Path(), c.Method(), strconv.Itoa(c.Response().StatusCode())).
+		Observe(dur.Seconds())
+
+	return err
+}
+
+// Auth validates the Bearer token. The master key bypasses the DB lookup.
+// On success, *domain.APIKey is stored in c.Locals(apiKeyLocalsKey).
+func (m *Middleware) Auth(c *fiber.Ctx) error {
+	token := httputil.ExtractBearerToken(c)
+	if token == "" {
+		return apperr.WriteError(c, fiber.StatusUnauthorized, "UNAUTHORIZED",
+			"Missing or invalid Authorization header", "")
+	}
+
+	if token == m.masterKey {
+		c.Locals(apiKeyLocalsKey, &domain.APIKey{KeyType: "secret", Name: "master"})
+		return c.Next()
+	}
+
+	hash := idgen.HashKey(token)
+	var key domain.APIKey
+	err := m.db.QueryRow(c.UserContext(),
+		`SELECT id, name, prefix, key_hash, key_type, active, created_at
+		 FROM api_keys WHERE key_hash = $1`, hash,
+	).Scan(&key.ID, &key.Name, &key.Prefix, &key.KeyHash, &key.KeyType, &key.Active, &key.CreatedAt)
+	if err != nil || !key.Active {
+		return apperr.WriteError(c, fiber.StatusUnauthorized, "UNAUTHORIZED", "Invalid API key", "")
+	}
+
+	c.Locals(apiKeyLocalsKey, &key)
+	return c.Next()
+}
+
+// Recovery catches panics and returns a 500.
+func (m *Middleware) Recovery(c *fiber.Ctx) error {
+	defer func() {
+		if rec := recover(); rec != nil {
+			m.log.Error().Interface("panic", rec).Str("path", c.Path()).Msg("panic recovered")
+			_ = apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
+				"An unexpected error occurred", "")
+		}
+	}()
+	return c.Next()
+}
+
+// RequireSecret rejects publishable-key requests to admin endpoints.
+// It is a package-level function (no receiver) since it reads only from locals.
+func RequireSecret(c *fiber.Ctx) error {
+	key, _ := c.Locals(apiKeyLocalsKey).(*domain.APIKey)
+	if key != nil && key.KeyType == "publishable" {
+		return apperr.WriteError(c, fiber.StatusForbidden, "FORBIDDEN",
+			"This endpoint requires a secret API key", "")
+	}
+	return c.Next()
+}
+
+// GetAPIKey is a convenience helper that returns the authenticated key from locals.
+// Returns nil if auth has not run or the key is missing.
+func GetAPIKey(c *fiber.Ctx) *domain.APIKey {
+	key, _ := c.Locals(apiKeyLocalsKey).(*domain.APIKey)
+	return key
+}

@@ -1,0 +1,354 @@
+// Package domain holds all shared data types used across the application.
+// It has zero internal dependencies — it is the import-graph anchor.
+package domain
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+// ── API errors ───────────────────────────────────────────────────────────────
+
+type APIError struct {
+	Code             string `json:"code"`
+	Message          string `json:"message"`
+	Field            string `json:"field,omitempty"`
+	RequestID        string `json:"request_id,omitempty"`
+	DocumentationURL string `json:"documentation_url,omitempty"`
+}
+
+type APIErrorResponse struct {
+	Error APIError `json:"error"`
+}
+
+// ── Pagination ───────────────────────────────────────────────────────────────
+
+type CursorPage[T any] struct {
+	Data       []T    `json:"data"`
+	HasMore    bool   `json:"has_more"`
+	NextCursor string `json:"next_cursor,omitempty"`
+}
+
+// ── API keys ─────────────────────────────────────────────────────────────────
+
+type APIKey struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Prefix    string    `json:"prefix"`
+	KeyHash   string    `json:"-"`
+	KeyType   string    `json:"key_type"` // "publishable" | "secret"
+	CreatedAt time.Time `json:"created_at"`
+	Active    bool      `json:"active"`
+}
+
+type APIKeyCreateInput struct {
+	Name    string `json:"name"`
+	KeyType string `json:"key_type"`
+}
+
+type APIKeyCreateResponse struct {
+	APIKey
+	RawKey string `json:"raw_key"`
+}
+
+// ── Events ───────────────────────────────────────────────────────────────────
+
+type Event struct {
+	EventID        string          `json:"event_id"`
+	CustomerID     string          `json:"customer_id"`
+	SubscriptionID string          `json:"subscription_id,omitempty"`
+	MetricKey      string          `json:"metric_key"`
+	Value          decimal.Decimal `json:"value"`
+	Timestamp      time.Time       `json:"timestamp"`
+	ReceivedAt     time.Time       `json:"received_at"`
+	Properties     json.RawMessage `json:"properties,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key"`
+}
+
+type EventInput struct {
+	CustomerID     string          `json:"customer_id"`
+	SubscriptionID string          `json:"subscription_id,omitempty"`
+	MetricKey      string          `json:"metric_key"`
+	Value          decimal.Decimal `json:"value"`
+	Timestamp      string          `json:"timestamp"`
+	Properties     json.RawMessage `json:"properties,omitempty"`
+	IdempotencyKey string          `json:"idempotency_key"`
+}
+
+type BatchEventInput struct {
+	Events []EventInput `json:"events"`
+}
+
+type BatchItemResult struct {
+	Index      int       `json:"index"`
+	Status     int       `json:"status"`
+	EventID    string    `json:"event_id,omitempty"`
+	Idempotent bool      `json:"idempotent,omitempty"`
+	Error      *APIError `json:"error,omitempty"`
+}
+
+type BatchResponse struct {
+	Results []BatchItemResult `json:"results"`
+}
+
+// ── Metrics (billable metric definitions) ────────────────────────────────────
+
+type Metric struct {
+	Key             string   `json:"key"`
+	DisplayName     string   `json:"display_name"`
+	AggregationType string   `json:"aggregation_type"`
+	ValueType       string   `json:"value_type"`
+	FilterableProps []string `json:"filterable_properties,omitempty"`
+	Active          bool     `json:"active"`
+	CreatedAt       string   `json:"created_at,omitempty"`
+}
+
+// ── Usage ────────────────────────────────────────────────────────────────────
+
+type UsageSummary struct {
+	CustomerID  string          `json:"customer_id"`
+	MetricKey   string          `json:"metric_key"`
+	PeriodStart time.Time       `json:"period_start"`
+	PeriodEnd   time.Time       `json:"period_end"`
+	Value       decimal.Decimal `json:"value"`
+	GroupBy     map[string]any  `json:"group_by,omitempty"`
+	Meta        UsageMeta       `json:"meta"`
+}
+
+type UsageMeta struct {
+	Consistency string `json:"consistency"`
+	LagSeconds  int64  `json:"lag_seconds,omitempty"`
+}
+
+type UsageComputeRequest struct {
+	CustomerID     string `json:"customer_id"`
+	SubscriptionID string `json:"subscription_id,omitempty"`
+	MetricKey      string `json:"metric_key"`
+	PeriodStart    string `json:"period_start"`
+	PeriodEnd      string `json:"period_end"`
+	IdempotencyKey string `json:"idempotency_key"`
+}
+
+type UsageComputeResult struct {
+	CustomerID     string          `json:"customer_id"`
+	SubscriptionID string          `json:"subscription_id,omitempty"`
+	MetricKey      string          `json:"metric_key"`
+	PeriodStart    time.Time       `json:"period_start"`
+	PeriodEnd      time.Time       `json:"period_end"`
+	Value          decimal.Decimal `json:"value"`
+	EventCount     int64           `json:"event_count"`
+	LateEventCount int64           `json:"late_event_count"`
+	Checksum       string          `json:"checksum"`
+	ComputedAt     time.Time       `json:"computed_at"`
+	Meta           UsageMeta       `json:"meta"`
+}
+
+// ── Price plans ───────────────────────────────────────────────────────────────
+
+type PricePlan struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Version   string          `json:"version"`
+	Currency  string          `json:"currency"`
+	Charges   []Charge        `json:"charges"`
+	RawDef    json.RawMessage `json:"-"`
+	CreatedAt time.Time       `json:"created_at"`
+}
+
+type Charge struct {
+	Key        string          `json:"key"`
+	MetricKey  string          `json:"metric_key"`
+	Model      string          `json:"model"` // per_unit, tiered, volume, package, flat_fee
+	Properties json.RawMessage `json:"properties"`
+}
+
+type PerUnitProps struct {
+	UnitAmount decimal.Decimal `json:"unit_amount"`
+}
+
+type Tier struct {
+	UpTo       *int64          `json:"up_to"` // nil = infinity
+	UnitAmount decimal.Decimal `json:"unit_amount"`
+	FlatAmount decimal.Decimal `json:"flat_amount"`
+}
+
+type TieredProps struct {
+	Tiers []Tier `json:"tiers"`
+}
+
+type VolumeProps struct {
+	Tiers []Tier `json:"tiers"`
+}
+
+type PackageProps struct {
+	PackageSize int64           `json:"package_size"`
+	UnitAmount  decimal.Decimal `json:"unit_amount"`
+}
+
+type FlatFeeProps struct {
+	Amount decimal.Decimal `json:"amount"`
+}
+
+// ── Subscriptions ─────────────────────────────────────────────────────────────
+
+type Subscription struct {
+	ID            string          `json:"id"`
+	CustomerID    string          `json:"customer_id"`
+	PlanID        string          `json:"plan_id"`
+	PlanVersion   string          `json:"plan_version"`
+	StartDate     time.Time       `json:"start_date"`
+	EndDate       *time.Time      `json:"end_date,omitempty"`
+	Overrides     json.RawMessage `json:"overrides,omitempty"`
+	BillingAnchor int             `json:"billing_anchor,omitempty"`
+	Status        string          `json:"status"`
+	CreatedAt     time.Time       `json:"created_at"`
+}
+
+type SubscriptionInput struct {
+	CustomerID    string          `json:"customer_id"`
+	PlanID        string          `json:"plan_id"`
+	PlanVersion   string          `json:"plan_version,omitempty"`
+	StartDate     string          `json:"start_date"`
+	EndDate       string          `json:"end_date,omitempty"`
+	Overrides     json.RawMessage `json:"overrides,omitempty"`
+	BillingAnchor int             `json:"billing_anchor,omitempty"`
+}
+
+// ── Pricing calculation ────────────────────────────────────────────────────────
+
+type CalculateRequest struct {
+	CustomerID     string `json:"customer_id"`
+	SubscriptionID string `json:"subscription_id"`
+	PeriodStart    string `json:"period_start"`
+	PeriodEnd      string `json:"period_end"`
+	IdempotencyKey string `json:"idempotency_key"`
+}
+
+type CalculationResult struct {
+	CalculationID  string          `json:"calculation_id"`
+	CustomerID     string          `json:"customer_id"`
+	SubscriptionID string          `json:"subscription_id"`
+	PeriodStart    time.Time       `json:"period_start"`
+	PeriodEnd      time.Time       `json:"period_end"`
+	Currency       string          `json:"currency"`
+	TotalAmount    decimal.Decimal `json:"total_amount"`
+	LineItems      []LineItem      `json:"line_items"`
+	Checksum       string          `json:"checksum"`
+	ComputedAt     time.Time       `json:"computed_at"`
+}
+
+type LineItem struct {
+	ChargeKey  string          `json:"charge_key"`
+	MetricKey  string          `json:"metric_key"`
+	Model      string          `json:"model"`
+	Quantity   decimal.Decimal `json:"quantity"`
+	UnitAmount decimal.Decimal `json:"unit_amount,omitempty"`
+	Amount     decimal.Decimal `json:"amount"`
+	Tiers      []TierBreakdown `json:"tiers,omitempty"`
+}
+
+type TierBreakdown struct {
+	UpTo       *int64          `json:"up_to"`
+	Quantity   decimal.Decimal `json:"quantity"`
+	UnitAmount decimal.Decimal `json:"unit_amount"`
+	Amount     decimal.Decimal `json:"amount"`
+}
+
+type PreviewRequest struct {
+	PlanID      string `json:"plan_id"`
+	PlanVersion string `json:"plan_version,omitempty"`
+	Usage       []struct {
+		MetricKey string          `json:"metric_key"`
+		Value     decimal.Decimal `json:"value"`
+	} `json:"usage"`
+}
+
+// ── Customers ─────────────────────────────────────────────────────────────────
+
+type Customer struct {
+	ID                string            `json:"id"`
+	Name              string            `json:"name"`
+	LogoURL           *string           `json:"logo_url"`
+	BillingProvider   string            `json:"billing_provider"`
+	BillingEnv        string            `json:"billing_env"`
+	Status            string            `json:"status"`
+	SubscriptionCount int64             `json:"subscription_count"`
+	TotalRevenueCents int64             `json:"total_revenue_cents"`
+	Currency          string            `json:"currency"`
+	Metadata          map[string]string `json:"metadata"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+}
+
+type CustomerDetail struct {
+	Customer
+	BillingConfig json.RawMessage `json:"billing_config"`
+}
+
+type BillingCredentialsInput struct {
+	Provider    string          `json:"provider"`
+	Credentials json.RawMessage `json:"credentials"`
+}
+
+type StripeCredentials struct {
+	Env            string `json:"env"`
+	PublishableKey string `json:"publishable_key"`
+	SecretKey      string `json:"secret_key"`
+	WebhookSecret  string `json:"webhook_secret,omitempty"`
+}
+
+type PaddleCredentials struct {
+	Env      string `json:"env"`
+	VendorID string `json:"vendor_id"`
+	APIKey   string `json:"api_key"`
+}
+
+type PayPalCredentials struct {
+	Env          string `json:"env"`
+	ClientID     string `json:"client_id"`
+	ClientSecret string `json:"client_secret"`
+	WebhookID    string `json:"webhook_id,omitempty"`
+}
+
+type WiseCredentials struct {
+	Env       string `json:"env"`
+	APIToken  string `json:"api_token"`
+	ProfileID string `json:"profile_id"`
+}
+
+type CustomerInput struct {
+	ID       string                  `json:"id,omitempty"`
+	Name     string                  `json:"name"`
+	Billing  BillingCredentialsInput `json:"billing"`
+	Metadata map[string]string       `json:"metadata,omitempty"`
+}
+
+type CustomerPatch struct {
+	Name     *string                  `json:"name,omitempty"`
+	Billing  *BillingCredentialsInput `json:"billing,omitempty"`
+	Status   *string                  `json:"status,omitempty"`
+	Metadata map[string]string        `json:"metadata,omitempty"`
+}
+
+type CustomerListResponse struct {
+	Customers  []Customer       `json:"customers"`
+	Pagination CursorPagination `json:"pagination"`
+	Meta       CustomerListMeta `json:"meta"`
+}
+
+type CursorPagination struct {
+	NextCursor *string `json:"next_cursor"`
+	HasMore    bool    `json:"has_more"`
+	Limit      int     `json:"limit"`
+}
+
+type CustomerListMeta struct {
+	Total       int64 `json:"total"`
+	ActiveCount int64 `json:"active_count"`
+}
+
+type CustomerLogoResponse struct {
+	LogoURL string `json:"logo_url"`
+}

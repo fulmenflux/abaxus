@@ -1,0 +1,19 @@
+// Package container defines the application dependency container (App).
+// All handler constructors accept *App and extract only what they need.
+package container
+
+import (
+	"github.com/abaxus/abaxus-api/internal/config"
+	"github.com/abaxus/abaxus-api/internal/observability"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/rs/zerolog"
+)
+
+// App holds every shared dependency. Handlers receive *App and unpack what
+// they need in their own New() constructors.
+type App struct {
+	Cfg     *config.Config
+	DB      *pgxpool.Pool
+	Log     zerolog.Logger
+	Metrics *observability.Metrics
+}

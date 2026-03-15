@@ -1,0 +1,29 @@
+FROM golang:1.25-alpine AS builder
+WORKDIR /app
+# Install delve
+RUN go install github.com/go-delve/delve/cmd/dlv@latest
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+# Build with debug symbols — no -s -w stripping, disable inlining/optimisations
+RUN CGO_ENABLED=0 GOOS=linux go build -gcflags="all=-N -l" -o bin/billing-api .
+
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates tzdata
+COPY --from=builder /go/bin/dlv          /usr/local/bin/dlv
+COPY --from=builder /app/bin/billing-api  /usr/local/bin/billing-api
+EXPOSE 8080 2345
+# --headless    : no terminal UI
+# --listen      : delve API port
+# --api-version : must match VS Code Go extension
+# --accept-multiclient : allow reconnects without restarting
+# --continue    : start the process immediately; attach whenever you like
+ENTRYPOINT [ \
+  "dlv", "exec", \
+  "--headless", \
+  "--listen=:2345", \
+  "--api-version=2", \
+  "--accept-multiclient", \
+  "--continue", \
+  "/usr/local/bin/billing-api" \
+]

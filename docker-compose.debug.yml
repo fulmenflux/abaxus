@@ -1,0 +1,13 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.debug
+    ports:
+      - "8080:8080"
+      - "2345:2345"   # delve remote debugger
+    # Both are required for delve to function inside a container
+    security_opt:
+      - seccomp:unconfined
+    cap_add:
+      - SYS_PTRACE

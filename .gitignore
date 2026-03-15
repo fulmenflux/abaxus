@@ -1,0 +1,23 @@
+# Build output
+bin/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
+.idea/
+
+# Claude Code
+.claude/
+
+# Go test cache & coverage
+*.test
+*.out
+coverage.html
+
+# OS
+.DS_Store
+Thumbs.db

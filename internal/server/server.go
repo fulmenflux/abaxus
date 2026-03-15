@@ -1,0 +1,97 @@
+// Package server wires all domain handlers into a fiber application.
+package server
+
+import (
+	"time"
+
+	"github.com/abaxus/abaxus-api/internal/config"
+	"github.com/abaxus/abaxus-api/internal/container"
+	"github.com/abaxus/abaxus-api/internal/domains/apikeys"
+	"github.com/abaxus/abaxus-api/internal/domains/customers"
+	"github.com/abaxus/abaxus-api/internal/domains/events"
+	"github.com/abaxus/abaxus-api/internal/domains/health"
+	domainmetrics "github.com/abaxus/abaxus-api/internal/domains/metrics"
+	"github.com/abaxus/abaxus-api/internal/domains/priceplans"
+	"github.com/abaxus/abaxus-api/internal/domains/pricing"
+	"github.com/abaxus/abaxus-api/internal/domains/subscriptions"
+	"github.com/abaxus/abaxus-api/internal/domains/usage"
+	"github.com/abaxus/abaxus-api/internal/middleware"
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/adaptor"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+// Build constructs and returns a fully wired fiber application.
+func Build(app *container.App) *fiber.App {
+	fiberApp := fiber.New(fiber.Config{
+		BodyLimit:             config.DefaultMaxBatchBytes,
+		ReadTimeout:           15 * time.Second,
+		WriteTimeout:          30 * time.Second,
+		IdleTimeout:           60 * time.Second,
+		DisableStartupMessage: true,
+		ProxyHeader:           fiber.HeaderXForwardedFor,
+	})
+
+	mw := middleware.New(app)
+
+	fiberApp.Use(mw.Recovery)
+	fiberApp.Use(mw.RequestID)
+	fiberApp.Use(mw.Logging)
+
+	healthH := health.New(app)
+	eventsH := events.New(app)
+	metricsH := domainmetrics.New(app)
+	usageH := usage.New(app)
+	pricePlansH := priceplans.New(app)
+	subsH := subscriptions.New(app)
+	pricingH := pricing.New(app)
+	apiKeysH := apikeys.New(app)
+	customersH := customers.New(app)
+
+	fiberApp.Get("/health", healthH.Live)
+	fiberApp.Get("/health/ready", healthH.Ready)
+	fiberApp.Get("/metrics", adaptor.HTTPHandler(promhttp.Handler()))
+	fiberApp.Get("/customers/:id/logo", customersH.ServeLogo)
+
+	v1 := fiberApp.Group("/v1", mw.Auth)
+
+	v1.Post("/events", eventsH.Ingest)
+	v1.Post("/events/batch", eventsH.IngestBatch)
+
+	sec := v1.Group("", middleware.RequireSecret)
+
+	sec.Get("/events", eventsH.List)
+	sec.Post("/events/backfill", eventsH.Backfill)
+
+	sec.Post("/metrics", metricsH.Create)
+	sec.Get("/metrics", metricsH.List)
+	sec.Patch("/metrics/:key", metricsH.Update)
+	sec.Delete("/metrics/:key", metricsH.Delete)
+
+	sec.Get("/usage/summary", usageH.Summary)
+	sec.Post("/usage/compute", usageH.Compute)
+
+	sec.Post("/price-plans", pricePlansH.Create)
+	sec.Get("/price-plans", pricePlansH.List)
+	sec.Get("/price-plans/:id/versions", pricePlansH.GetVersions)
+
+	sec.Post("/subscriptions", subsH.Create)
+	sec.Get("/subscriptions", subsH.List)
+
+	sec.Post("/pricing/calculate", pricingH.Calculate)
+	sec.Post("/pricing/preview", pricingH.Preview)
+
+	sec.Post("/api-keys", apiKeysH.Create)
+	sec.Get("/api-keys", apiKeysH.List)
+
+	sec.Post("/customers", customersH.Create)
+	sec.Get("/customers", customersH.List)
+	sec.Get("/customers/:id", customersH.Get)
+	sec.Patch("/customers/:id", customersH.Update)
+	sec.Delete("/customers/:id", customersH.Delete)
+	sec.Post("/customers/:id/billing", customersH.ReplaceBilling)
+	sec.Put("/customers/:id/logo", customersH.UploadLogo)
+	sec.Delete("/customers/:id/logo", customersH.DeleteLogo)
+
+	return fiberApp
+}

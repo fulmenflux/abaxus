@@ -1,0 +1,96 @@
+package aggregation
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/shopspring/decimal"
+)
+
+// implSQL is the Aggregator implementation backed by a SQL executor.
+type implSQL struct {
+	t  Type
+	db Executor
+}
+
+// NewSQL returns an Aggregator for t using db as the database executor.
+func NewSQL(t Type, db Executor) Aggregator { return implSQL{t: t, db: db} }
+
+// ParseSQL constructs an Aggregator from a raw string using db as the executor.
+// Unknown type strings are treated as invalid (IsValid returns false) but still
+// produce a default SUM expression so callers can degrade gracefully.
+func ParseSQL(s string, db Executor) Aggregator { return NewSQL(Type(s), db) }
+
+func (i implSQL) SQL() string   { return sqlFor(i.t) }
+func (i implSQL) IsValid() bool { return i.t.IsValid() }
+
+// Ingest writes one event directly into the events table.
+// Uses ON CONFLICT DO NOTHING for idempotency.
+func (i implSQL) Ingest(ctx context.Context, event domain.Event) error {
+	_, err := i.db.Exec(ctx,
+		`INSERT INTO events
+		 (id, customer_id, subscription_id, metric_key, value, timestamp, received_at, properties, idempotency_key)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		 ON CONFLICT (idempotency_key) DO NOTHING`,
+		event.EventID, event.CustomerID, event.SubscriptionID, event.MetricKey,
+		event.Value, event.Timestamp, event.ReceivedAt, event.Properties, event.IdempotencyKey,
+	)
+	return err
+}
+
+// Aggregate computes the aggregated value and event count over the given period.
+// When AggregateParams.SubscriptionID is non-empty the query is restricted to
+// events belonging to that subscription.
+func (i implSQL) Aggregate(ctx context.Context, p AggregateParams) (AggregateResult, error) {
+	var res AggregateResult
+	expr := sqlFor(i.t)
+
+	var query string
+	var args []any
+
+	if p.SubscriptionID != "" {
+		query = fmt.Sprintf(
+			`SELECT COALESCE(%s, 0), COUNT(*) FROM events
+			 WHERE customer_id = $1 AND metric_key = $2
+			   AND timestamp >= $3 AND timestamp < $4
+			   AND subscription_id = $5`,
+			expr)
+		args = []any{p.CustomerID, p.MetricKey, p.PeriodStart, p.PeriodEnd, p.SubscriptionID}
+	} else {
+		query = fmt.Sprintf(
+			`SELECT COALESCE(%s, 0), COUNT(*) FROM events
+			 WHERE customer_id = $1 AND metric_key = $2
+			   AND timestamp >= $3 AND timestamp < $4`,
+			expr)
+		args = []any{p.CustomerID, p.MetricKey, p.PeriodStart, p.PeriodEnd}
+	}
+
+	err := i.db.QueryRow(ctx, query, args...).Scan(&res.Value, &res.EventCount)
+	if err != nil {
+		res.Value = decimal.Zero
+	}
+	return res, err
+}
+
+// sqlFor returns the SQL expression for t, defaulting to SUM(value) for unknown types.
+func sqlFor(t Type) string {
+	switch t {
+	case Sum:
+		return "SUM(value)"
+	case Count:
+		return "COUNT(value)::DECIMAL(20,10)"
+	case Max:
+		return "MAX(value)"
+	case Min:
+		return "MIN(value)"
+	case Last:
+		return "(SELECT value FROM events e2 WHERE e2.customer_id = events.customer_id" +
+			" AND e2.metric_key = events.metric_key" +
+			" AND e2.timestamp >= events.timestamp ORDER BY e2.timestamp DESC LIMIT 1)"
+	case UniqueCount:
+		return "COUNT(DISTINCT properties->>'user_id')::DECIMAL(20,10)"
+	default:
+		return "SUM(value)"
+	}
+}
