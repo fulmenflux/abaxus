@@ -7,11 +7,14 @@ import (
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domains/apikeys"
+	"github.com/abaxus/abaxus-api/internal/domains/auditlogs"
 	"github.com/abaxus/abaxus-api/internal/domains/customers"
+	"github.com/abaxus/abaxus-api/internal/domains/entitlements"
 	"github.com/abaxus/abaxus-api/internal/domains/events"
 	"github.com/abaxus/abaxus-api/internal/domains/health"
 	"github.com/abaxus/abaxus-api/internal/domains/invoices"
 	domainmetrics "github.com/abaxus/abaxus-api/internal/domains/metrics"
+	"github.com/abaxus/abaxus-api/internal/domains/settings"
 	"github.com/abaxus/abaxus-api/internal/domains/priceplans"
 	"github.com/abaxus/abaxus-api/internal/domains/pricing"
 	"github.com/abaxus/abaxus-api/internal/domains/subscriptions"
@@ -55,6 +58,9 @@ func Build(app *container.App) *fiber.App {
 	apiKeysH := apikeys.New(app)
 	customersH := customers.New(app)
 	invoicesH := invoices.New(app)
+	settingsH := settings.New(app)
+	auditLogsH := auditlogs.New(app)
+	entitlementsH := entitlements.New(app)
 
 	fiberApp.Get("/health", healthH.Live)
 	fiberApp.Get("/health/ready", healthH.Ready)
@@ -86,6 +92,9 @@ func Build(app *container.App) *fiber.App {
 
 	sec.Post("/subscriptions", subsH.Create)
 	sec.Get("/subscriptions", subsH.List)
+	sec.Post("/subscriptions/:id/amendments", subsH.CreateAmendment)
+	sec.Get("/subscriptions/:id/amendments", subsH.ListAmendments)
+	sec.Delete("/subscriptions/:id/amendments/:amendment_id", subsH.CancelAmendment)
 
 	sec.Post("/pricing/calculate", pricingH.Calculate)
 	sec.Post("/pricing/preview", pricingH.Preview)
@@ -99,16 +108,30 @@ func Build(app *container.App) *fiber.App {
 	sec.Patch("/customers/:id", customersH.Update)
 	sec.Delete("/customers/:id", customersH.Delete)
 	sec.Post("/customers/:id/billing", customersH.ReplaceBilling)
+	sec.Post("/customers/:id/payment-methods", customersH.UpsertPaymentMethod)
 	sec.Put("/customers/:id/logo", customersH.UploadLogo)
 	sec.Delete("/customers/:id/logo", customersH.DeleteLogo)
 
 	sec.Post("/invoices", invoicesH.Create)
+	sec.Post("/invoices/bulk", invoicesH.BulkCreate)
 	sec.Get("/invoices", invoicesH.List)
 	sec.Get("/invoices/:id", invoicesH.Get)
 	sec.Get("/invoices/:id/events", invoicesH.ListEvents)
 	sec.Post("/invoices/:id/send-email", invoicesH.SendEmail)
 	sec.Post("/invoices/:id/email-viewed", invoicesH.MarkEmailViewed)
 	sec.Post("/invoices/:id/charge", invoicesH.Charge)
+	sec.Post("/invoices/:id/archive", invoicesH.Archive)
+
+	sec.Get("/settings", settingsH.List)
+	sec.Get("/settings/:section/:page", settingsH.Get)
+	sec.Put("/settings/:section/:page", settingsH.Upsert)
+
+	sec.Get("/audit-logs", auditLogsH.List)
+
+	sec.Get("/entitlements", entitlementsH.Resolve)
+	sec.Get("/entitlements/check", entitlementsH.Check)
+	sec.Get("/price-plans/:id/versions/:version/entitlements", pricePlansH.GetEntitlements)
+	sec.Post("/price-plans/:id/deprecate", pricePlansH.Deprecate)
 
 	return fiberApp
 }

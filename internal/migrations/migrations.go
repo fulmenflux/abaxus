@@ -176,6 +176,94 @@ CREATE TABLE IF NOT EXISTS invoice_events (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_invoice_events_invoice ON invoice_events (invoice_id, created_at);
+
+-- Payment methods: tokenized payment instruments per customer.
+-- Raw card data is NEVER stored. Only provider-issued tokens are kept,
+-- encrypted at rest with AES-256-GCM. Display fields (last4, brand, exp)
+-- are plaintext solely for UI rendering.
+CREATE TABLE IF NOT EXISTS payment_methods (
+    id                         TEXT PRIMARY KEY,
+    customer_id                TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    provider                   TEXT NOT NULL,              -- 'stripe', 'paddle', …
+    provider_customer_id_enc   TEXT,                       -- encrypted provider cus_xxx
+    provider_payment_method_enc TEXT NOT NULL,             -- encrypted provider pm_xxx / token
+    type                       TEXT NOT NULL DEFAULT 'card', -- card | bank_account | wallet
+    display_brand              TEXT,                       -- 'visa', 'mastercard' (safe to store)
+    display_last4              TEXT,                       -- last 4 digits (safe to store)
+    display_exp_month          INT,
+    display_exp_year           INT,
+    is_default                 BOOLEAN NOT NULL DEFAULT false,
+    created_at                 TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_payment_methods_customer ON payment_methods (customer_id);
+
+-- Settings: per-page JSON config keyed by (section_name, page_name).
+-- section_order / page_order control display ordering in the UI.
+CREATE TABLE IF NOT EXISTS settings (
+    section_name  TEXT NOT NULL,
+    section_order INT  NOT NULL DEFAULT 0,
+    page_name     TEXT NOT NULL,
+    page_order    INT  NOT NULL DEFAULT 0,
+    settings      JSONB NOT NULL DEFAULT '{}',
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (section_name, page_name)
+);
+
+-- Entitlement definitions: access rights attached to a price plan version.
+-- Customers inherit entitlements from all active subscriptions (resolved at query time).
+CREATE TABLE IF NOT EXISTS entitlement_definitions (
+    id           TEXT PRIMARY KEY,
+    plan_id      TEXT NOT NULL,
+    plan_version TEXT NOT NULL,
+    feature_key  TEXT NOT NULL,         -- stable slug, e.g. 'sso', 'max_seats'
+    display_name TEXT NOT NULL DEFAULT '',
+    type         TEXT NOT NULL,         -- 'boolean' | 'limit' | 'custom'
+    value        JSONB NOT NULL,        -- true | 50 | {"rpm":1000}
+    metric_key   TEXT,                  -- optional: ties a 'limit' to usage_aggregates
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (plan_id, plan_version, feature_key)
+);
+CREATE INDEX IF NOT EXISTS idx_entitlements_plan    ON entitlement_definitions (plan_id, plan_version);
+CREATE INDEX IF NOT EXISTS idx_entitlements_feature ON entitlement_definitions (feature_key);
+
+-- Plan version metadata: scheduling, changelog, and deprecation.
+-- All columns are additive; existing rows simply have NULLs.
+ALTER TABLE price_plans ADD COLUMN IF NOT EXISTS effective_from TIMESTAMPTZ;
+ALTER TABLE price_plans ADD COLUMN IF NOT EXISTS changelog      TEXT;
+ALTER TABLE price_plans ADD COLUMN IF NOT EXISTS deprecated_at  TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_price_plans_effective ON price_plans (effective_from) WHERE effective_from IS NOT NULL;
+
+-- Subscription amendments: scheduled lifecycle changes applied by the worker.
+CREATE TABLE IF NOT EXISTS subscription_amendments (
+    id                   TEXT PRIMARY KEY,
+    subscription_id      TEXT NOT NULL REFERENCES subscriptions(id),
+    type                 TEXT NOT NULL,                          -- plan_change | override_update | pause | resume | cancel
+    status               TEXT NOT NULL DEFAULT 'scheduled',     -- scheduled | applied | cancelled
+    effective_at         TIMESTAMPTZ NOT NULL,
+    apply_at_period_end  BOOLEAN NOT NULL DEFAULT false,
+    payload              JSONB NOT NULL DEFAULT '{}',
+    applied_at           TIMESTAMPTZ,
+    cancelled_at         TIMESTAMPTZ,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_amendments_subscription ON subscription_amendments (subscription_id, status);
+CREATE INDEX IF NOT EXISTS idx_amendments_pending      ON subscription_amendments (effective_at) WHERE status = 'scheduled';
+
+-- Centralized audit log for all non-invoice mutating operations.
+-- Complements invoice_events (which covers the invoice lifecycle only).
+-- Written asynchronously via the audit.Writer batch goroutine.
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id          TEXT PRIMARY KEY,
+    event_type  TEXT NOT NULL,         -- e.g. 'customer.created', 'metric.deactivated'
+    entity_type TEXT NOT NULL,         -- e.g. 'customer', 'metric', 'subscription'
+    entity_id   TEXT NOT NULL,         -- primary key of the affected row
+    actor       TEXT NOT NULL DEFAULT 'system',
+    metadata    JSONB,                 -- optional context (provider, plan_id, …)
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_entity   ON audit_logs (entity_type, entity_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_type     ON audit_logs (event_type, created_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created  ON audit_logs (created_at);
 `
 
 // Run executes all DDL migrations idempotently.

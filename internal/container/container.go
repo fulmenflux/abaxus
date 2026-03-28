@@ -3,6 +3,7 @@
 package container
 
 import (
+	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,4 +17,5 @@ type App struct {
 	DB      *pgxpool.Pool
 	Log     zerolog.Logger
 	Metrics *observability.Metrics
+	Audit   *audit.Writer
 }

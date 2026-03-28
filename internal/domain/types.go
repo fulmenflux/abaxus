@@ -145,16 +145,88 @@ type UsageComputeResult struct {
 	Meta           UsageMeta       `json:"meta"`
 }
 
+// ── Entitlements ──────────────────────────────────────────────────────────────
+
+// EntitlementInput is accepted inside a price plan body at creation time.
+type EntitlementInput struct {
+	FeatureKey  string          `json:"feature_key"`
+	DisplayName string          `json:"display_name"`
+	// Type is "boolean", "limit", or "custom".
+	Type      string          `json:"type"`
+	Value     json.RawMessage `json:"value"`
+	// MetricKey links a "limit" entitlement to a tracked metric so that
+	// current_usage is automatically populated from usage_aggregates.
+	MetricKey string `json:"metric_key,omitempty"`
+}
+
+// EntitlementDefinition is the persisted form, enriched with DB-generated fields.
+type EntitlementDefinition struct {
+	ID          string          `json:"id"`
+	PlanID      string          `json:"plan_id"`
+	PlanVersion string          `json:"plan_version"`
+	FeatureKey  string          `json:"feature_key"`
+	DisplayName string          `json:"display_name"`
+	Type        string          `json:"type"`
+	Value       json.RawMessage `json:"value"`
+	MetricKey   string          `json:"metric_key,omitempty"`
+	CreatedAt   time.Time       `json:"created_at"`
+}
+
+// ResolvedEntitlement is one entry in the merged entitlement set returned
+// for a specific customer. Limit types include usage fields when metric_key
+// is set; boolean and custom types omit them.
+type ResolvedEntitlement struct {
+	FeatureKey   string          `json:"feature_key"`
+	DisplayName  string          `json:"display_name"`
+	Type         string          `json:"type"`
+	Granted      bool            `json:"granted"`
+	Value        json.RawMessage `json:"value"`
+	MetricKey    string          `json:"metric_key,omitempty"`
+	CurrentUsage *float64        `json:"current_usage,omitempty"`
+	Remaining    *float64        `json:"remaining,omitempty"`
+	Exceeded     bool            `json:"exceeded"`
+}
+
+// EntitlementsResponse is the full resolved payload for GET /v1/entitlements.
+type EntitlementsResponse struct {
+	CustomerID   string                `json:"customer_id"`
+	ResolvedAt   time.Time             `json:"resolved_at"`
+	Sources      []string              `json:"sources"`
+	Entitlements []ResolvedEntitlement `json:"entitlements"`
+}
+
+// EntitlementCheckResponse is the minimal payload for GET /v1/entitlements/check.
+type EntitlementCheckResponse struct {
+	CustomerID   string          `json:"customer_id"`
+	FeatureKey   string          `json:"feature_key"`
+	Granted      bool            `json:"granted"`
+	Type         string          `json:"type,omitempty"`
+	Value        json.RawMessage `json:"value,omitempty"`
+	MetricKey    string          `json:"metric_key,omitempty"`
+	CurrentUsage *float64        `json:"current_usage,omitempty"`
+	Remaining    *float64        `json:"remaining,omitempty"`
+	Exceeded     bool            `json:"exceeded"`
+}
+
 // ── Price plans ───────────────────────────────────────────────────────────────
 
 type PricePlan struct {
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	Version   string          `json:"version"`
-	Currency  string          `json:"currency"`
-	Charges   []Charge        `json:"charges"`
-	RawDef    json.RawMessage `json:"-"`
-	CreatedAt time.Time       `json:"created_at"`
+	ID            string             `json:"id"`
+	Name          string             `json:"name"`
+	Version       string             `json:"version"`
+	Currency      string             `json:"currency"`
+	Charges       []Charge           `json:"charges"`
+	Entitlements  []EntitlementInput `json:"entitlements,omitempty"`
+	EffectiveFrom *time.Time         `json:"effective_from,omitempty"`
+	Changelog     string             `json:"changelog,omitempty"`
+	DeprecatedAt  *time.Time         `json:"deprecated_at,omitempty"`
+	RawDef        json.RawMessage    `json:"-"`
+	CreatedAt     time.Time          `json:"created_at"`
+}
+
+type DeprecatePlanInput struct {
+	Version string `json:"version"`
+	Force   bool   `json:"force,omitempty"`
 }
 
 type Charge struct {
@@ -189,6 +261,32 @@ type PackageProps struct {
 
 type FlatFeeProps struct {
 	Amount decimal.Decimal `json:"amount"`
+}
+
+// ── Subscription amendments ───────────────────────────────────────────────────
+
+type SubscriptionAmendment struct {
+	ID               string          `json:"id"`
+	SubscriptionID   string          `json:"subscription_id"`
+	Type             string          `json:"type"`    // plan_change | override_update | pause | resume | cancel
+	Status           string          `json:"status"`  // scheduled | applied | cancelled
+	EffectiveAt      time.Time       `json:"effective_at"`
+	ApplyAtPeriodEnd bool            `json:"apply_at_period_end"`
+	Payload          json.RawMessage `json:"payload"`
+	AppliedAt        *time.Time      `json:"applied_at,omitempty"`
+	CancelledAt      *time.Time      `json:"cancelled_at,omitempty"`
+	CreatedAt        time.Time       `json:"created_at"`
+}
+
+type AmendmentInput struct {
+	Type             string          `json:"type"`
+	EffectiveAt      string          `json:"effective_at,omitempty"`
+	ApplyAtPeriodEnd bool            `json:"apply_at_period_end"`
+	// plan_change fields
+	NewPlanID      string `json:"new_plan_id,omitempty"`
+	NewPlanVersion string `json:"new_plan_version,omitempty"`
+	// override_update fields
+	Overrides json.RawMessage `json:"overrides,omitempty"`
 }
 
 // ── Subscriptions ─────────────────────────────────────────────────────────────
@@ -302,9 +400,13 @@ type Invoice struct {
 type InvoiceInput struct {
 	CustomerID      string   `json:"customer_id"`
 	SubscriptionIDs []string `json:"subscription_ids"`
-	PeriodStart     string   `json:"period_start"`
-	PeriodEnd       string   `json:"period_end"`
-	IdempotencyKey  string   `json:"idempotency_key,omitempty"`
+	// Explicit period — use when you know the exact dates.
+	PeriodStart string `json:"period_start,omitempty"`
+	PeriodEnd   string `json:"period_end,omitempty"`
+	// CutoffDate — alternative to explicit period dates. Becomes period_end;
+	// period_start is derived from the customer's last invoice or earliest subscription start.
+	CutoffDate     string `json:"cutoff_date,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 type InvoiceEvent struct {
@@ -336,6 +438,7 @@ type Customer struct {
 type CustomerDetail struct {
 	Customer
 	BillingConfig json.RawMessage `json:"billing_config"`
+	PaymentMethod *PaymentMethod  `json:"payment_method,omitempty"`
 }
 
 type BillingCredentialsInput struct {
@@ -370,10 +473,11 @@ type WiseCredentials struct {
 }
 
 type CustomerInput struct {
-	ID       string                  `json:"id,omitempty"`
-	Name     string                  `json:"name"`
-	Billing  BillingCredentialsInput `json:"billing"`
-	Metadata map[string]string       `json:"metadata,omitempty"`
+	ID            string                  `json:"id,omitempty"`
+	Name          string                  `json:"name"`
+	Billing       BillingCredentialsInput `json:"billing"`
+	Metadata      map[string]string       `json:"metadata,omitempty"`
+	PaymentMethod *PaymentMethodInput     `json:"payment_method,omitempty"`
 }
 
 type CustomerPatch struct {
@@ -402,4 +506,87 @@ type CustomerListMeta struct {
 
 type CustomerLogoResponse struct {
 	LogoURL string `json:"logo_url"`
+}
+
+// ── Payment methods ───────────────────────────────────────────────────────────
+
+// PaymentMethod is the API-safe view. Encrypted provider tokens are never
+// included in responses — only display-safe fields are exposed.
+type PaymentMethod struct {
+	ID              string    `json:"id"`
+	CustomerID      string    `json:"customer_id"`
+	Provider        string    `json:"provider"`
+	Type            string    `json:"type"`
+	DisplayBrand    string    `json:"display_brand,omitempty"`
+	DisplayLast4    string    `json:"display_last4,omitempty"`
+	DisplayExpMonth int       `json:"display_exp_month,omitempty"`
+	DisplayExpYear  int       `json:"display_exp_year,omitempty"`
+	IsDefault       bool      `json:"is_default"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// PaymentMethodInput is accepted by POST /v1/customers/:id/payment-methods.
+// The caller submits the provider-issued token (e.g. Stripe pm_xxx) — never
+// raw card numbers. The API encrypts the token before persisting.
+type PaymentMethodInput struct {
+	Provider              string `json:"provider"`                          // 'stripe'
+	ProviderCustomerID    string `json:"provider_customer_id,omitempty"`    // Stripe cus_xxx
+	ProviderPaymentMethod string `json:"provider_payment_method"`           // Stripe pm_xxx
+	Type                  string `json:"type"`                              // 'card'
+	DisplayBrand          string `json:"display_brand,omitempty"`
+	DisplayLast4          string `json:"display_last4,omitempty"`
+	DisplayExpMonth       int    `json:"display_exp_month,omitempty"`
+	DisplayExpYear        int    `json:"display_exp_year,omitempty"`
+	IsDefault             bool   `json:"is_default"`
+}
+
+// ── Bulk invoicing ────────────────────────────────────────────────────────────
+
+type BulkInvoiceInput struct {
+	// CutoffDate is the period_end for every customer invoice (RFC3339).
+	// Each customer's period_start is derived as the end of their last invoice,
+	// or the earliest active subscription start_date if no prior invoice exists.
+	CutoffDate string `json:"cutoff_date"`
+}
+
+type BulkInvoiceError struct {
+	CustomerID string `json:"customer_id"`
+	Error      string `json:"error"`
+}
+
+type BulkInvoiceResult struct {
+	Created         int                `json:"created"`
+	SkippedZero     int                `json:"skipped_zero"`
+	SkippedExisting int                `json:"skipped_existing"`
+	Errors          []BulkInvoiceError `json:"errors"`
+	Invoices        []Invoice          `json:"invoices"`
+}
+
+// ── Settings ──────────────────────────────────────────────────────────────────
+
+type SettingsRow struct {
+	SectionName  string          `json:"section_name"`
+	SectionOrder int             `json:"section_order"`
+	PageName     string          `json:"page_name"`
+	PageOrder    int             `json:"page_order"`
+	Settings     json.RawMessage `json:"settings"`
+	UpdatedAt    time.Time       `json:"updated_at"`
+}
+
+type SettingsUpsertInput struct {
+	SectionOrder *int            `json:"section_order,omitempty"`
+	PageOrder    *int            `json:"page_order,omitempty"`
+	Settings     json.RawMessage `json:"settings"`
+}
+
+// ── Audit Logs ────────────────────────────────────────────────────────────────
+
+type AuditLog struct {
+	ID         string          `json:"id"`
+	EventType  string          `json:"event_type"`
+	EntityType string          `json:"entity_type"`
+	EntityID   string          `json:"entity_id"`
+	Actor      string          `json:"actor"`
+	Metadata   json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt  time.Time       `json:"created_at"`
 }

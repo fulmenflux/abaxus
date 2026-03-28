@@ -129,6 +129,22 @@ func validateBillingCredentials(b domain.BillingCredentialsInput) error {
 	return nil
 }
 
+// nullableString returns nil if s is empty, otherwise &s — for optional TEXT columns.
+func nullableString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// nullableInt returns nil if n is 0, otherwise &n — for optional INT columns.
+func nullableInt(n int) *int {
+	if n == 0 {
+		return nil
+	}
+	return &n
+}
+
 // validateStatusTransition returns an error if the transition is not allowed.
 // Allowed: active→inactive, active→suspended, suspended→active. inactive is terminal.
 func validateStatusTransition(current, next string) error {

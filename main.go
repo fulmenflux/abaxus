@@ -8,9 +8,11 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domains/invoices"
+	"github.com/abaxus/abaxus-api/internal/domains/subscriptions"
 	"github.com/abaxus/abaxus-api/internal/migrations"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/abaxus/abaxus-api/internal/pgdb"
@@ -49,18 +51,28 @@ func main() {
 	}
 	logger.Info().Msg("database migrations applied")
 
+	// Audit writer.
+	auditWriter := audit.New(pool, logger)
+
 	// App container.
 	app := &container.App{
 		Cfg:     cfg,
 		DB:      pool,
 		Log:     logger,
 		Metrics: metrics,
+		Audit:   auditWriter,
 	}
 
 	// Background workers.
 	var wg sync.WaitGroup
 	worker := pgq.New(app)
 	invoiceWorker := invoices.NewWorker(app)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		auditWriter.Run(ctx)
+	}()
 
 	wg.Add(1)
 	go func() {
@@ -78,6 +90,13 @@ func main() {
 	go func() {
 		defer wg.Done()
 		invoiceWorker.Start(ctx)
+	}()
+
+	amendmentWorker := subscriptions.NewAmendmentWorker(app)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		amendmentWorker.Start(ctx)
 	}()
 
 	// HTTP server.

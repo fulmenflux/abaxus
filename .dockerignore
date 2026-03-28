@@ -1,0 +1,24 @@
+# Claude Code / editor metadata
+.claude/
+
+# Git
+.git/
+.gitignore
+
+# Test files
+test/
+
+# Local environment overrides
+*.env
+.env*
+
+# Editor
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# README / docs (not needed in image)
+README.md

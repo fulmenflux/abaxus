@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/apperr"
+	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
@@ -17,13 +18,14 @@ import (
 
 // Handler serves /v1/subscriptions endpoints.
 type Handler struct {
-	db  *pgxpool.Pool
-	log zerolog.Logger
+	db    *pgxpool.Pool
+	log   zerolog.Logger
+	audit *audit.Writer
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	return &Handler{db: app.DB, log: app.Log}
+	return &Handler{db: app.DB, log: app.Log, audit: app.Audit}
 }
 
 // Create handles POST /v1/subscriptions.
@@ -103,6 +105,11 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 			"Failed to create subscription", "")
 	}
 
+	h.audit.Log("subscription.created", "subscription", sub.ID, map[string]any{
+		"customer_id":  sub.CustomerID,
+		"plan_id":      sub.PlanID,
+		"plan_version": sub.PlanVersion,
+	})
 	return apperr.WriteJSON(c, fiber.StatusCreated, sub)
 }
 

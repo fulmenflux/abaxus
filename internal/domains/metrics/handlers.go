@@ -7,6 +7,7 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/aggregation"
 	"github.com/abaxus/abaxus-api/internal/apperr"
+	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/gofiber/fiber/v2"
@@ -16,13 +17,14 @@ import (
 
 // Handler serves /v1/metrics endpoints.
 type Handler struct {
-	db  *pgxpool.Pool
-	log zerolog.Logger
+	db    *pgxpool.Pool
+	log   zerolog.Logger
+	audit *audit.Writer
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	return &Handler{db: app.DB, log: app.Log}
+	return &Handler{db: app.DB, log: app.Log, audit: app.Audit}
 }
 
 // Create handles POST /v1/metrics.
@@ -58,6 +60,9 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Failed to create metric", "")
 	}
+	h.audit.Log("metric.created", "metric", m.Key, map[string]any{
+		"aggregation_type": m.AggregationType,
+	})
 	return apperr.WriteJSON(c, fiber.StatusCreated, m)
 }
 
@@ -120,6 +125,7 @@ func (h *Handler) Update(c *fiber.Ctx) error {
 				"Update failed", "")
 		}
 	}
+	h.audit.Log("metric.updated", "metric", key, nil)
 	return apperr.WriteJSON(c, fiber.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -136,6 +142,7 @@ func (h *Handler) Delete(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND",
 			"Metric not found or already inactive", "key")
 	}
+	h.audit.Log("metric.deactivated", "metric", key, nil)
 	return apperr.WriteJSON(c, fiber.StatusOK, map[string]string{"status": "deactivated"})
 }
 

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/apperr"
+	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
@@ -17,12 +18,13 @@ import (
 
 // Handler serves /v1/api-keys.
 type Handler struct {
-	db *pgxpool.Pool
+	db    *pgxpool.Pool
+	audit *audit.Writer
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	return &Handler{db: app.DB}
+	return &Handler{db: app.DB, audit: app.Audit}
 }
 
 // Create handles POST /v1/api-keys.
@@ -59,13 +61,18 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 			"Failed to store key", "")
 	}
 
-	return apperr.WriteJSON(c, fiber.StatusCreated, domain.APIKeyCreateResponse{
+	resp := domain.APIKeyCreateResponse{
 		APIKey: domain.APIKey{
 			ID: id, Name: input.Name, Prefix: prefix,
 			KeyType: input.KeyType, Active: true, CreatedAt: time.Now().UTC(),
 		},
 		RawKey: rawKey,
+	}
+	h.audit.Log("api_key.created", "api_key", id, map[string]any{
+		"name":     input.Name,
+		"key_type": input.KeyType,
 	})
+	return apperr.WriteJSON(c, fiber.StatusCreated, resp)
 }
 
 // List handles GET /v1/api-keys.
