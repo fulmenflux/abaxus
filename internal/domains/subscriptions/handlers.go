@@ -1,8 +1,10 @@
-// Package subscriptions handles subscription creation and listing.
+// Package subscriptions handles subscription creation, listing, and updates.
 package subscriptions
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/apperr"
@@ -81,6 +83,28 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 		}
 	}
 
+	// Duplicate check: reject if an active subscription for the same customer+plan
+	// already starts within the same calendar month.
+	var dupExists bool
+	if err := h.db.QueryRow(c.UserContext(), `
+		SELECT EXISTS(
+			SELECT 1 FROM subscriptions
+			WHERE customer_id = $1
+			  AND plan_id     = $2
+			  AND status      = 'active'
+			  AND date_trunc('month', start_date AT TIME ZONE 'UTC') =
+			      date_trunc('month', $3::timestamptz AT TIME ZONE 'UTC')
+		)`, input.CustomerID, input.PlanID, startDate,
+	).Scan(&dupExists); err != nil {
+		h.log.Error().Err(err).Msg("duplicate subscription check")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
+			"Failed to validate subscription uniqueness", "")
+	}
+	if dupExists {
+		return apperr.WriteError(c, fiber.StatusConflict, "DUPLICATE_SUBSCRIPTION",
+			"An active subscription for this customer and plan already exists in the same billing period", "plan_id")
+	}
+
 	sub := domain.Subscription{
 		ID:            "sub_" + idgen.NewULID(),
 		CustomerID:    input.CustomerID,
@@ -144,4 +168,168 @@ func (h *Handler) List(c *fiber.Ctx) error {
 		subs = []domain.Subscription{}
 	}
 	return apperr.WriteJSON(c, fiber.StatusOK, domain.CursorPage[domain.Subscription]{Data: subs, HasMore: false})
+}
+
+// Update handles PATCH /v1/subscriptions/:id.
+// Supports changing customer_id, plan_id, plan_version, start_date, and status.
+func (h *Handler) Update(c *fiber.Ctx) error {
+	id := c.Params("id")
+	ctx := c.UserContext()
+
+	var patch domain.SubscriptionPatch
+	if !apperr.ReadJSON(c, &patch) {
+		return nil
+	}
+
+	// Load current row.
+	var cur domain.Subscription
+	err := h.db.QueryRow(ctx,
+		`SELECT id, customer_id, plan_id, plan_version, start_date, status FROM subscriptions WHERE id = $1`, id,
+	).Scan(&cur.ID, &cur.CustomerID, &cur.PlanID, &cur.PlanVersion, &cur.StartDate, &cur.Status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "subscription not found", "id")
+	}
+	if err != nil {
+		h.log.Error().Err(err).Msg("load subscription for patch")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "database error", "")
+	}
+
+	// Validate status transition if requested.
+	if patch.Status != nil && *patch.Status != cur.Status {
+		allowed := map[string][]string{
+			"active":    {"cancelled", "paused"},
+			"paused":    {"active", "cancelled"},
+			"cancelled": {},
+		}
+		ok := false
+		for _, s := range allowed[cur.Status] {
+			if s == *patch.Status {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "INVALID_STATUS_TRANSITION",
+				fmt.Sprintf("cannot transition from %q to %q", cur.Status, *patch.Status), "status")
+		}
+	}
+
+	// Resolve effective values for duplicate check.
+	effectiveCustomer := cur.CustomerID
+	if patch.CustomerID != nil {
+		effectiveCustomer = *patch.CustomerID
+	}
+	effectivePlan := cur.PlanID
+	if patch.PlanID != nil {
+		effectivePlan = *patch.PlanID
+	}
+	effectiveStart := cur.StartDate
+	if patch.StartDate != nil {
+		t, err := time.Parse(time.RFC3339, *patch.StartDate)
+		if err != nil {
+			return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+				"start_date must be ISO8601", "start_date")
+		}
+		effectiveStart = t
+	}
+
+	// Duplicate check (exclude self).
+	if patch.CustomerID != nil || patch.PlanID != nil || patch.StartDate != nil {
+		var dupExists bool
+		if err := h.db.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM subscriptions
+				WHERE customer_id = $1
+				  AND plan_id     = $2
+				  AND status      = 'active'
+				  AND id         != $3
+				  AND date_trunc('month', start_date AT TIME ZONE 'UTC') =
+				      date_trunc('month', $4::timestamptz AT TIME ZONE 'UTC')
+			)`, effectiveCustomer, effectivePlan, id, effectiveStart,
+		).Scan(&dupExists); err != nil {
+			h.log.Error().Err(err).Msg("duplicate subscription check on update")
+			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "database error", "")
+		}
+		if dupExists {
+			return apperr.WriteError(c, fiber.StatusConflict, "DUPLICATE_SUBSCRIPTION",
+				"An active subscription for this customer and plan already exists in the same billing period", "plan_id")
+		}
+	}
+
+	// Resolve new plan version if plan changed.
+	if patch.PlanID != nil && patch.PlanVersion == nil {
+		var newVersion string
+		err := h.db.QueryRow(ctx,
+			`SELECT version FROM price_plans WHERE id = $1 ORDER BY created_at DESC LIMIT 1`, *patch.PlanID,
+		).Scan(&newVersion)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "plan not found", "plan_id")
+		}
+		if err != nil {
+			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "database error", "")
+		}
+		patch.PlanVersion = &newVersion
+	}
+
+	// Build dynamic SET clause.
+	setClauses := []string{}
+	args := []any{}
+	i := 1
+
+	if patch.CustomerID != nil {
+		setClauses = append(setClauses, fmt.Sprintf("customer_id = $%d", i))
+		args = append(args, *patch.CustomerID)
+		i++
+	}
+	if patch.PlanID != nil {
+		setClauses = append(setClauses, fmt.Sprintf("plan_id = $%d", i))
+		args = append(args, *patch.PlanID)
+		i++
+	}
+	if patch.PlanVersion != nil {
+		setClauses = append(setClauses, fmt.Sprintf("plan_version = $%d", i))
+		args = append(args, *patch.PlanVersion)
+		i++
+	}
+	if patch.StartDate != nil {
+		setClauses = append(setClauses, fmt.Sprintf("start_date = $%d", i))
+		args = append(args, effectiveStart)
+		i++
+	}
+	if patch.Status != nil {
+		setClauses = append(setClauses, fmt.Sprintf("status = $%d", i))
+		args = append(args, *patch.Status)
+		i++
+	}
+
+	if len(setClauses) == 0 {
+		// Nothing to update — return current row as-is.
+	} else {
+		args = append(args, id)
+		query := fmt.Sprintf(`UPDATE subscriptions SET %s WHERE id = $%d`,
+			strings.Join(setClauses, ", "), i)
+		if _, err := h.db.Exec(ctx, query, args...); err != nil {
+			h.log.Error().Err(err).Msg("update subscription")
+			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "database error", "")
+		}
+	}
+
+	// Reload and return.
+	var updated domain.Subscription
+	if err := h.db.QueryRow(ctx,
+		`SELECT id, customer_id, plan_id, plan_version, start_date, end_date, overrides, billing_anchor, status, created_at
+		 FROM subscriptions WHERE id = $1`, id,
+	).Scan(&updated.ID, &updated.CustomerID, &updated.PlanID, &updated.PlanVersion,
+		&updated.StartDate, &updated.EndDate, &updated.Overrides, &updated.BillingAnchor,
+		&updated.Status, &updated.CreatedAt,
+	); err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "database error", "")
+	}
+
+	h.audit.Log("subscription.updated", "subscription", id, map[string]any{
+		"customer_id": updated.CustomerID,
+		"plan_id":     updated.PlanID,
+		"status":      updated.Status,
+	})
+	return apperr.WriteJSON(c, fiber.StatusOK, updated)
 }

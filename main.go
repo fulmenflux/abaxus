@@ -15,6 +15,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domains/subscriptions"
 	"github.com/abaxus/abaxus-api/internal/migrations"
 	"github.com/abaxus/abaxus-api/internal/observability"
+	"github.com/abaxus/abaxus-api/internal/payments"
 	"github.com/abaxus/abaxus-api/internal/pgdb"
 	"github.com/abaxus/abaxus-api/internal/pgq"
 	"github.com/rs/zerolog"
@@ -56,11 +57,12 @@ func main() {
 
 	// App container.
 	app := &container.App{
-		Cfg:     cfg,
-		DB:      pool,
-		Log:     logger,
-		Metrics: metrics,
-		Audit:   auditWriter,
+		Cfg:         cfg,
+		DB:          pool,
+		Log:         logger,
+		Metrics:     metrics,
+		Audit:       auditWriter,
+		PaymentsSvc: payments.NewService(pool, cfg.EncryptionKey),
 	}
 
 	// Background workers.

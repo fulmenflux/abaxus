@@ -27,8 +27,9 @@ func (i implSQL) IsValid() bool { return i.t.IsValid() }
 
 // Ingest writes one event directly into the events table.
 // Uses ON CONFLICT DO NOTHING for idempotency.
-func (i implSQL) Ingest(ctx context.Context, event domain.Event) error {
-	_, err := i.db.Exec(ctx,
+// Returns inserted=true only when a new row was written; inserted=false for duplicates.
+func (i implSQL) Ingest(ctx context.Context, event domain.Event) (bool, error) {
+	tag, err := i.db.Exec(ctx,
 		`INSERT INTO events
 		 (id, customer_id, subscription_id, metric_key, value, timestamp, received_at, properties, idempotency_key)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -36,7 +37,10 @@ func (i implSQL) Ingest(ctx context.Context, event domain.Event) error {
 		event.EventID, event.CustomerID, event.SubscriptionID, event.MetricKey,
 		event.Value, event.Timestamp, event.ReceivedAt, event.Properties, event.IdempotencyKey,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // Aggregate computes the aggregated value and event count over the given period.

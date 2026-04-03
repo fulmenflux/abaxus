@@ -15,11 +15,13 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/encryption"
 	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/payments"
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"
 )
+
 
 // Handler serves /v1/customers endpoints.
 type Handler struct {
@@ -27,32 +29,38 @@ type Handler struct {
 	log           zerolog.Logger
 	encryptionKey string
 	audit         *audit.Writer
+	paymentsSvc   *payments.Service
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	return &Handler{db: app.DB, log: app.Log, encryptionKey: app.Cfg.EncryptionKey, audit: app.Audit}
+	return &Handler{
+		db:            app.DB,
+		log:           app.Log,
+		encryptionKey: app.Cfg.EncryptionKey,
+		audit:         app.Audit,
+		paymentsSvc:   app.PaymentsSvc,
+	}
 }
 
-// loadDetail fetches and decrypts a customer by id. Returns (nil, nil) when not found.
+// loadDetail fetches a customer by id. Returns (nil, nil) when not found.
 func (h *Handler) loadDetail(ctx context.Context, id string) (*domain.CustomerDetail, error) {
-	var enc string
 	var metaRaw []byte
 	var hasLogo bool
 	cust := &domain.CustomerDetail{}
 
 	err := h.db.QueryRow(ctx, `
 		SELECT
-			c.id, c.name, c.billing_provider, c.billing_env, c.billing_enc,
+			c.id, c.name, c.billing_provider,
 			c.status, COALESCE(c.metadata::text, '{}'), c.currency, c.created_at, c.updated_at,
 			EXISTS(SELECT 1 FROM customer_logos cl WHERE cl.customer_id = c.id),
 			COUNT(s.id)
 		FROM customers c
 		LEFT JOIN subscriptions s ON s.customer_id = c.id AND s.status = 'active'
 		WHERE c.id = $1
-		GROUP BY c.id, c.name, c.billing_provider, c.billing_env, c.billing_enc,
+		GROUP BY c.id, c.name, c.billing_provider,
 			c.status, c.metadata, c.currency, c.created_at, c.updated_at`, id).Scan(
-		&cust.ID, &cust.Name, &cust.BillingProvider, &cust.BillingEnv, &enc,
+		&cust.ID, &cust.Name, &cust.BillingProvider,
 		&cust.Status, &metaRaw, &cust.Currency, &cust.CreatedAt, &cust.UpdatedAt,
 		&hasLogo, &cust.SubscriptionCount,
 	)
@@ -69,12 +77,6 @@ func (h *Handler) loadDetail(ctx context.Context, id string) (*domain.CustomerDe
 	if cust.Metadata == nil {
 		cust.Metadata = map[string]string{}
 	}
-
-	plaintext, err := encryption.Decrypt(h.encryptionKey, enc)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt billing credentials: %w", err)
-	}
-	cust.BillingConfig = buildBillingConfigSummary(cust.BillingProvider, plaintext)
 
 	if hasLogo {
 		u := fmt.Sprintf("/customers/%s/logo", cust.ID)
@@ -110,25 +112,10 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	if input.Name == "" {
 		return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "VALIDATION_ERROR", "name is required", "name")
 	}
-	if input.Billing.Provider == "" {
-		return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "VALIDATION_ERROR",
-			"billing.provider is required", "billing.provider")
-	}
-	if err := validateBillingCredentials(input.Billing); err != nil {
-		return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "VALIDATION_ERROR",
-			err.Error(), "billing.credentials")
-	}
 
 	id := input.ID
 	if id == "" {
 		id = "cus_" + idgen.NewULID()
-	}
-
-	credsJSON, _ := json.Marshal(input.Billing.Credentials)
-	enc, err := encryption.Encrypt(h.encryptionKey, credsJSON)
-	if err != nil {
-		h.log.Error().Err(err).Msg("encrypt billing credentials")
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "encryption failed", "")
 	}
 
 	meta := input.Metadata
@@ -136,7 +123,6 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 		meta = map[string]string{}
 	}
 	metaJSON, _ := json.Marshal(meta)
-	billingEnv := billingEnvFromCreds(input.Billing.Credentials)
 
 	ctx := c.UserContext()
 	tx, err := h.db.Begin(ctx)
@@ -147,9 +133,8 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	_, err = tx.Exec(ctx,
-		`INSERT INTO customers (id, name, billing_provider, billing_env, billing_enc, metadata)
-		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		id, input.Name, input.Billing.Provider, billingEnv, enc, metaJSON)
+		`INSERT INTO customers (id, name, billing_provider, metadata) VALUES ($1, $2, $3, $4)`,
+		id, input.Name, input.BillingProvider, metaJSON)
 	if err != nil {
 		if strings.Contains(err.Error(), "unique") || strings.Contains(err.Error(), "duplicate") {
 			return apperr.WriteError(c, fiber.StatusConflict, "CONFLICT",
@@ -207,7 +192,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	}
 	h.audit.Log("customer.created", "customer", id, map[string]any{
 		"name":     input.Name,
-		"provider": input.Billing.Provider,
+		"provider": input.BillingProvider,
 	})
 	return apperr.WriteJSON(c, fiber.StatusCreated, detail)
 }
@@ -252,14 +237,14 @@ func (h *Handler) List(c *fiber.Ctx) error {
 	whereArgs = append(whereArgs, limit+1)
 	query := fmt.Sprintf(`
 		SELECT
-			c.id, c.name, c.billing_provider, c.billing_env,
+			c.id, c.name, c.billing_provider,
 			c.status, COALESCE(c.metadata::text, '{}'), c.currency, c.created_at, c.updated_at,
 			EXISTS(SELECT 1 FROM customer_logos cl WHERE cl.customer_id = c.id),
 			COUNT(s.id)
 		FROM customers c
 		LEFT JOIN subscriptions s ON s.customer_id = c.id AND s.status = 'active'
 		%s
-		GROUP BY c.id, c.name, c.billing_provider, c.billing_env,
+		GROUP BY c.id, c.name, c.billing_provider,
 			c.status, c.metadata, c.currency, c.created_at, c.updated_at
 		ORDER BY c.id ASC
 		LIMIT $%d`, whereClause, argIdx)
@@ -277,7 +262,7 @@ func (h *Handler) List(c *fiber.Ctx) error {
 		var metaRaw []byte
 		var hasLogo bool
 		if err := rows.Scan(
-			&cust.ID, &cust.Name, &cust.BillingProvider, &cust.BillingEnv,
+			&cust.ID, &cust.Name, &cust.BillingProvider,
 			&cust.Status, &metaRaw, &cust.Currency, &cust.CreatedAt, &cust.UpdatedAt,
 			&hasLogo, &cust.SubscriptionCount,
 		); err != nil {
@@ -386,26 +371,9 @@ func (h *Handler) Update(c *fiber.Ctx) error {
 		args = append(args, metaJSON)
 		argIdx++
 	}
-	if patch.Billing != nil {
-		if err := validateBillingCredentials(*patch.Billing); err != nil {
-			return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "VALIDATION_ERROR",
-				err.Error(), "billing.credentials")
-		}
-		credsJSON, _ := json.Marshal(patch.Billing.Credentials)
-		enc, err := encryption.Encrypt(h.encryptionKey, credsJSON)
-		if err != nil {
-			h.log.Error().Err(err).Msg("encrypt billing credentials")
-			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "encryption failed", "")
-		}
-		billingEnv := billingEnvFromCreds(patch.Billing.Credentials)
+	if patch.BillingProvider != nil {
 		setClauses = append(setClauses, fmt.Sprintf("billing_provider = $%d", argIdx))
-		args = append(args, patch.Billing.Provider)
-		argIdx++
-		setClauses = append(setClauses, fmt.Sprintf("billing_env = $%d", argIdx))
-		args = append(args, billingEnv)
-		argIdx++
-		setClauses = append(setClauses, fmt.Sprintf("billing_enc = $%d", argIdx))
-		args = append(args, enc)
+		args = append(args, *patch.BillingProvider)
 		argIdx++
 	}
 
@@ -533,55 +501,6 @@ func (h *Handler) UpsertPaymentMethod(c *fiber.Ctx) error {
 	return apperr.WriteJSON(c, fiber.StatusOK, result)
 }
 
-// ReplaceBilling handles POST /v1/customers/:id/billing.
-func (h *Handler) ReplaceBilling(c *fiber.Ctx) error {
-	id := c.Params("id")
-	var input domain.BillingCredentialsInput
-	if !apperr.ReadJSON(c, &input) {
-		return nil
-	}
-	if input.Provider == "" {
-		return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "VALIDATION_ERROR",
-			"provider is required", "provider")
-	}
-	if err := validateBillingCredentials(input); err != nil {
-		return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "VALIDATION_ERROR",
-			err.Error(), "credentials")
-	}
-
-	ctx := c.UserContext()
-	var exists bool
-	_ = h.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM customers WHERE id = $1)`, id).Scan(&exists)
-	if !exists {
-		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "customer not found", "id")
-	}
-
-	credsJSON, _ := json.Marshal(input.Credentials)
-	enc, err := encryption.Encrypt(h.encryptionKey, credsJSON)
-	if err != nil {
-		h.log.Error().Err(err).Msg("encrypt billing credentials")
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "encryption failed", "")
-	}
-	billingEnv := billingEnvFromCreds(input.Credentials)
-
-	if _, err := h.db.Exec(ctx,
-		`UPDATE customers SET billing_provider=$1, billing_env=$2, billing_enc=$3, updated_at=NOW() WHERE id=$4`,
-		input.Provider, billingEnv, enc, id); err != nil {
-		h.log.Error().Err(err).Msg("replace customer billing")
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
-	}
-
-	detail, err := h.loadDetail(ctx, id)
-	if err != nil || detail == nil {
-		h.log.Error().Err(err).Msg("load customer after billing replace")
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
-	}
-	h.audit.Log("customer.billing_replaced", "customer", id, map[string]any{
-		"provider": input.Provider,
-	})
-	return apperr.WriteJSON(c, fiber.StatusOK, detail)
-}
-
 // UploadLogo handles PUT /v1/customers/:id/logo.
 func (h *Handler) UploadLogo(c *fiber.Ctx) error {
 	id := c.Params("id")
@@ -663,6 +582,105 @@ func (h *Handler) DeleteLogo(c *fiber.Ctx) error {
 	}
 	h.audit.Log("customer.logo_deleted", "customer", id, nil)
 	return c.SendStatus(fiber.StatusNoContent)
+}
+
+// AdyenSession handles POST /v1/customers/:id/adyen-session.
+// Creates a zero-auth Adyen checkout session the browser uses to initialise
+// the Drop-in for card tokenisation. The customer does not need to exist yet
+// (useful for the "new customer" form that pre-generates an ID).
+func (h *Handler) AdyenSession(c *fiber.Ctx) error {
+	id := c.Params("id")
+	if id == "" {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "customer id is required", "id")
+	}
+	returnURL := c.Query("return_url", "https://localhost")
+	currency := c.Query("currency", "USD")
+
+	ctx := c.UserContext()
+	result, err := h.paymentsSvc.CreateAdyenSession(ctx, id, returnURL, currency)
+	if err != nil {
+		h.log.Warn().Err(err).Str("customer_id", id).Msg("create adyen session")
+		return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "ADYEN_ERROR", err.Error(), "")
+	}
+	return apperr.WriteJSON(c, fiber.StatusOK, result)
+}
+
+// AdyenSessionComplete handles POST /v1/customers/:id/adyen-session/complete.
+// Called by the browser after the Adyen Drop-in reports a successful
+// authorisation. Fetches the latest stored payment method for this customer
+// from Adyen, encrypts the token, and upserts it in our database.
+func (h *Handler) AdyenSessionComplete(c *fiber.Ctx) error {
+	id := c.Params("id")
+	ctx := c.UserContext()
+
+	var exists bool
+	_ = h.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM customers WHERE id = $1)`, id).Scan(&exists)
+	if !exists {
+		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "customer not found", "id")
+	}
+
+	stored, err := h.paymentsSvc.FetchAdyenStoredMethod(ctx, id)
+	if err != nil {
+		h.log.Warn().Err(err).Str("customer_id", id).Msg("fetch adyen stored method")
+		return apperr.WriteError(c, fiber.StatusBadGateway, "ADYEN_ERROR", err.Error(), "")
+	}
+
+	pmEnc, encErr := encryption.Encrypt(h.encryptionKey, []byte(stored.RecurringDetailReference))
+	if encErr != nil {
+		h.log.Error().Err(encErr).Msg("encrypt adyen recurring reference")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "encryption failed", "")
+	}
+	custIDEnc, encErr := encryption.Encrypt(h.encryptionKey, []byte(id))
+	if encErr != nil {
+		h.log.Error().Err(encErr).Msg("encrypt adyen shopper reference")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "encryption failed", "")
+	}
+
+	tx, err := h.db.Begin(ctx)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	if _, err := tx.Exec(ctx, `DELETE FROM payment_methods WHERE customer_id = $1`, id); err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
+	}
+
+	pmID := "pm_" + idgen.NewULID()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO payment_methods
+			(id, customer_id, provider, provider_customer_id_enc, provider_payment_method_enc,
+			 type, display_brand, display_last4, display_exp_month, display_exp_year, is_default)
+		VALUES ($1,$2,'adyen',$3,$4,'card',$5,$6,$7,$8,true)`,
+		pmID, id, custIDEnc, pmEnc,
+		nullableString(stored.Brand), nullableString(stored.Last4),
+		nullableInt(stored.ExpiryMonth), nullableInt(stored.ExpiryYear),
+	); err != nil {
+		h.log.Error().Err(err).Msg("insert adyen payment method")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
+	}
+
+	var result domain.PaymentMethod
+	_ = h.db.QueryRow(ctx, `
+		SELECT id, customer_id, provider, type,
+		       COALESCE(display_brand,''), COALESCE(display_last4,''),
+		       COALESCE(display_exp_month,0), COALESCE(display_exp_year,0),
+		       is_default, created_at
+		FROM payment_methods WHERE id = $1`, pmID).Scan(
+		&result.ID, &result.CustomerID, &result.Provider, &result.Type,
+		&result.DisplayBrand, &result.DisplayLast4,
+		&result.DisplayExpMonth, &result.DisplayExpYear,
+		&result.IsDefault, &result.CreatedAt,
+	)
+	h.audit.Log("customer.payment_method_replaced", "customer", id, map[string]any{
+		"provider": "adyen",
+		"type":     "card",
+	})
+	return apperr.WriteJSON(c, fiber.StatusOK, result)
 }
 
 // ServeLogo handles GET /customers/:id/logo — public, no auth required.

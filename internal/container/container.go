@@ -6,6 +6,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/observability"
+	"github.com/abaxus/abaxus-api/internal/payments"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"
 )
@@ -13,9 +14,10 @@ import (
 // App holds every shared dependency. Handlers receive *App and unpack what
 // they need in their own New() constructors.
 type App struct {
-	Cfg     *config.Config
-	DB      *pgxpool.Pool
-	Log     zerolog.Logger
-	Metrics *observability.Metrics
-	Audit   *audit.Writer
+	Cfg         *config.Config
+	DB          *pgxpool.Pool
+	Log         zerolog.Logger
+	Metrics     *observability.Metrics
+	Audit       *audit.Writer
+	PaymentsSvc *payments.Service
 }

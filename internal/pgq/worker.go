@@ -105,25 +105,29 @@ func (w *Worker) processBatch(ctx context.Context, workerID string) int {
 			continue
 		}
 
-		err := aggregation.NewSQL(aggregation.Sum, tx).Ingest(ctx, evt)
+		inserted, err := aggregation.NewSQL(aggregation.Sum, tx).Ingest(ctx, evt)
 		if err != nil {
 			_, _ = tx.Exec(ctx, `UPDATE event_queue SET status = 'failed' WHERE id = $1`, item.queueID)
 			continue
 		}
 
-		// Update materialised aggregate (real-time queries)
-		periodStart := time.Date(evt.Timestamp.Year(), evt.Timestamp.Month(), 1, 0, 0, 0, 0, time.UTC)
-		periodEnd := periodStart.AddDate(0, 1, 0)
-		_, _ = tx.Exec(ctx,
-			`INSERT INTO usage_aggregates
-			 (customer_id, metric_key, period_start, period_end, agg_value, event_count, updated_at)
-			 VALUES ($1,$2,$3,$4,$5,1,NOW())
-			 ON CONFLICT (customer_id, metric_key, period_start) DO UPDATE
-			 SET agg_value   = usage_aggregates.agg_value + EXCLUDED.agg_value,
-			     event_count = usage_aggregates.event_count + 1,
-			     updated_at  = NOW()`,
-			evt.CustomerID, evt.MetricKey, periodStart, periodEnd, evt.Value,
-		)
+		// Only update the materialised aggregate when the event was actually inserted.
+		// If Ingest hit ON CONFLICT DO NOTHING (duplicate idempotency_key), inserted=false
+		// and we must skip this step to avoid double-counting usage.
+		if inserted {
+			periodStart := time.Date(evt.Timestamp.Year(), evt.Timestamp.Month(), 1, 0, 0, 0, 0, time.UTC)
+			periodEnd := periodStart.AddDate(0, 1, 0)
+			_, _ = tx.Exec(ctx,
+				`INSERT INTO usage_aggregates
+				 (customer_id, metric_key, period_start, period_end, agg_value, event_count, updated_at)
+				 VALUES ($1,$2,$3,$4,$5,1,NOW())
+				 ON CONFLICT (customer_id, metric_key, period_start) DO UPDATE
+				 SET agg_value   = usage_aggregates.agg_value + EXCLUDED.agg_value,
+				     event_count = usage_aggregates.event_count + 1,
+				     updated_at  = NOW()`,
+				evt.CustomerID, evt.MetricKey, periodStart, periodEnd, evt.Value,
+			)
+		}
 
 		_, _ = tx.Exec(ctx, `UPDATE event_queue SET status = 'completed' WHERE id = $1`, item.queueID)
 		processed++

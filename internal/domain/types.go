@@ -304,6 +304,14 @@ type Subscription struct {
 	CreatedAt     time.Time       `json:"created_at"`
 }
 
+type SubscriptionPatch struct {
+	CustomerID  *string `json:"customer_id,omitempty"`
+	PlanID      *string `json:"plan_id,omitempty"`
+	PlanVersion *string `json:"plan_version,omitempty"`
+	StartDate   *string `json:"start_date,omitempty"`
+	Status      *string `json:"status,omitempty"`
+}
+
 type SubscriptionInput struct {
 	CustomerID    string          `json:"customer_id"`
 	PlanID        string          `json:"plan_id"`
@@ -425,7 +433,6 @@ type Customer struct {
 	Name              string            `json:"name"`
 	LogoURL           *string           `json:"logo_url"`
 	BillingProvider   string            `json:"billing_provider"`
-	BillingEnv        string            `json:"billing_env"`
 	Status            string            `json:"status"`
 	SubscriptionCount int64             `json:"subscription_count"`
 	TotalRevenueCents int64             `json:"total_revenue_cents"`
@@ -437,14 +444,25 @@ type Customer struct {
 
 type CustomerDetail struct {
 	Customer
-	BillingConfig json.RawMessage `json:"billing_config"`
-	PaymentMethod *PaymentMethod  `json:"payment_method,omitempty"`
+	PaymentMethod *PaymentMethod `json:"payment_method,omitempty"`
 }
 
-type BillingCredentialsInput struct {
-	Provider    string          `json:"provider"`
-	Credentials json.RawMessage `json:"credentials"`
+type CustomerInput struct {
+	ID              string            `json:"id,omitempty"`
+	Name            string            `json:"name"`
+	BillingProvider string            `json:"billing_provider,omitempty"`
+	Metadata        map[string]string `json:"metadata,omitempty"`
+	PaymentMethod   *PaymentMethodInput `json:"payment_method,omitempty"`
 }
+
+type CustomerPatch struct {
+	Name            *string           `json:"name,omitempty"`
+	BillingProvider *string           `json:"billing_provider,omitempty"`
+	Status          *string           `json:"status,omitempty"`
+	Metadata        map[string]string `json:"metadata,omitempty"`
+}
+
+// ── Payment provider credential types (used for org-level settings) ───────────
 
 type StripeCredentials struct {
 	Env            string `json:"env"`
@@ -472,19 +490,12 @@ type WiseCredentials struct {
 	ProfileID string `json:"profile_id"`
 }
 
-type CustomerInput struct {
-	ID            string                  `json:"id,omitempty"`
-	Name          string                  `json:"name"`
-	Billing       BillingCredentialsInput `json:"billing"`
-	Metadata      map[string]string       `json:"metadata,omitempty"`
-	PaymentMethod *PaymentMethodInput     `json:"payment_method,omitempty"`
-}
-
-type CustomerPatch struct {
-	Name     *string                  `json:"name,omitempty"`
-	Billing  *BillingCredentialsInput `json:"billing,omitempty"`
-	Status   *string                  `json:"status,omitempty"`
-	Metadata map[string]string        `json:"metadata,omitempty"`
+type AdyenCredentials struct {
+	APIKey          string `json:"api_key"`
+	MerchantAccount string `json:"merchant_account"`
+	ClientKey       string `json:"client_key"`       // browser-side key for Drop-in
+	Environment     string `json:"environment"`      // "test" | "live"
+	LiveURLPrefix   string `json:"live_url_prefix,omitempty"` // required for live
 }
 
 type CustomerListResponse struct {

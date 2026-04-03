@@ -80,7 +80,10 @@ type Aggregator interface {
 	IsValid() bool
 	// Ingest writes one event directly into the events table via the given executor.
 	// The executor may be a connection pool or an in-progress transaction.
-	Ingest(ctx context.Context, event domain.Event) error
+	// Returns (true, nil) when the row was inserted, (false, nil) when the event was
+	// a duplicate (idempotency_key conflict, ON CONFLICT DO NOTHING), and (false, err)
+	// on any real database error.
+	Ingest(ctx context.Context, event domain.Event) (inserted bool, err error)
 	// Aggregate computes the aggregated value and event count over the given period.
 	Aggregate(ctx context.Context, p AggregateParams) (AggregateResult, error)
 }

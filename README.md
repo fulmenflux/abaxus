@@ -120,7 +120,7 @@ POST /v1/price-plans
 
 ## 3. Customers — Who Gets Billed
 
-A customer record holds identity, billing provider configuration, and optionally a saved payment method.
+A customer record holds identity and optionally a saved payment method. Payment provider credentials (API keys, webhook secrets) are configured once at the organisation level in **Settings → Integrations → Payment Processing** and shared across all customers — there are no per-customer credentials to manage.
 
 **Create:**
 ```http
@@ -128,13 +128,7 @@ POST /v1/customers
 {
   "id": "cust_acme",
   "name": "Acme Corp",
-  "billing": {
-    "provider": "stripe",
-    "credentials": {
-      "publishable_key": "pk_test_...",
-      "secret_key": "sk_test_..."
-    }
-  },
+  "billing_provider": "stripe",
   "metadata": { "plan_tier": "growth" },
   "payment_method": {
     "provider": "stripe",
@@ -148,18 +142,31 @@ POST /v1/customers
 }
 ```
 
-> **Important:** Always supply `provider_customer_id` (Stripe `cus_xxx`) alongside `provider_payment_method`. Stripe requires the PaymentMethod to be attached to a Customer to be reusable across multiple charges. Without it, the second charge will fail with a 400 error.
+`billing_provider` is an optional label (`stripe`, `adyen`, `paddle`, `paypal`, `wise`) stored for display and filtering. Credentials are always read from org-level settings at charge time — rotating keys takes effect immediately for all customers.
 
-Billing provider credentials are stored encrypted (AES-256-GCM). Charges use the global **Integrations → Payment Processing** settings, not per-customer credentials — rotating keys in settings takes effect immediately for all customers.
+> **Stripe:** Always supply `provider_customer_id` (`cus_xxx`) alongside `provider_payment_method`. Stripe requires the PaymentMethod to be attached to a Customer for reuse across multiple charges. Without it, the second charge will fail with HTTP 400.
+
+> **Adyen:** Payment methods are tokenised through the **Adyen Drop-in** UI component (see Adyen Drop-in Flow below). Use `POST /v1/customers/:id/adyen-session` to create a checkout session, mount the Drop-in in the browser, then call `POST /v1/customers/:id/adyen-session/complete` after the Drop-in completes. The backend fetches the stored `recurringDetailReference` from Adyen and upserts it as the customer's payment method automatically.
+
+**Patch fields** (`PATCH /v1/customers/:id`):
+
+| Field | Type | Description |
+|---|---|---|
+| `name` | string | Display name |
+| `billing_provider` | string | Provider label — does not affect credentials |
+| `status` | string | `active` → `inactive` \| `suspended`; `suspended` → `active`; `inactive` is terminal |
+| `metadata` | object | Arbitrary key-value pairs |
 
 | Endpoint | Description |
 |---|---|
 | `POST /v1/customers` | Create a customer |
 | `GET /v1/customers` | List all customers |
 | `GET /v1/customers/:id` | Get customer detail |
-| `PATCH /v1/customers/:id` | Update name, status, metadata, or billing credentials |
+| `PATCH /v1/customers/:id` | Update name, status, metadata, or billing provider label |
 | `DELETE /v1/customers/:id` | Delete a customer |
-| `POST /v1/customers/:id/payment-methods` | Replace the default payment method |
+| `POST /v1/customers/:id/payment-methods` | Replace the default payment method (Stripe) |
+| `POST /v1/customers/:id/adyen-session` | Create an Adyen Drop-in checkout session |
+| `POST /v1/customers/:id/adyen-session/complete` | Fetch stored Adyen PM and upsert it |
 | `PUT /v1/customers/:id/logo` | Upload a logo image |
 | `DELETE /v1/customers/:id/logo` | Remove the logo |
 
@@ -624,7 +631,7 @@ Soft overage requires an additional charge defined in the price plan (e.g. `mode
 
 ---
 
-## 10. Proposed: Plan & Subscription Version Management
+## 10. Plan & Subscription Version Management
 
 Price plans are immutable by design — every change creates a new version. This section describes the proposed enhancements that make versioning operationally useful: scheduling plan version promotions, deprecating old versions, and amending active subscriptions without breaking historical billing.
 
@@ -818,7 +825,7 @@ Define metrics
     ↓
 Create price plan  (charges + entitlement definitions; immutable versions)
     ↓
-Create customer    (billing provider config + payment method)
+Create customer    (name + optional billing_provider label + optional payment method)
     ↓
 Create subscription  (binds customer to plan version; entitlements become active immediately)
     ↓
@@ -843,4 +850,44 @@ Archive invoice →  archived
 
 Charge credentials are read from the global **Integrations → Payment Processing** settings, not from per-customer records. Rotating keys in settings takes effect immediately for all customers.
 
-For Stripe, the payment method record must include `provider_customer_id` (`cus_xxx`) so that PaymentIntents are created with the Customer attachment — this is required for reusing a PaymentMethod across multiple charges. Without it, Stripe will reject the second charge with HTTP 400.
+### Supported providers
+
+| Provider | Charge mechanism | Payment method token |
+|---|---|---|
+| `stripe` | Stripe PaymentIntents API | `pm_xxx` (Stripe PaymentMethod ID) |
+| `adyen` | Adyen Checkout `/payments` with stored method | `recurringDetailReference` |
+
+### Stripe
+
+Payment method records must include `provider_customer_id` (`cus_xxx`) alongside `provider_payment_method`. Stripe requires the PaymentMethod to be attached to a Customer for reuse across multiple charges. Without it, Stripe will reject the second charge with HTTP 400.
+
+Card tokenisation uses Stripe.js / Stripe Elements in the browser — raw card numbers never reach the API.
+
+### Adyen Drop-in Flow
+
+Adyen uses a server-assisted session flow so that the browser Drop-in can store cards without raw card data touching the API:
+
+```
+1. POST /v1/customers/:id/adyen-session
+   ← { session_id, session_data, client_key, environment }
+
+2. Browser mounts Adyen Web Drop-in with the session.
+   User enters card details and submits the Drop-in.
+   Adyen stores the card and fires onPaymentCompleted({ resultCode: "Authorised" }).
+
+3. POST /v1/customers/:id/adyen-session/complete
+   ← { id, provider: "adyen", display_brand, display_last4, … }
+   (API calls Adyen listRecurringDetails, picks the most recent stored method,
+    encrypts the recurringDetailReference, and upserts it as the payment method.)
+```
+
+`POST /v1/customers/:id/adyen-session` accepts optional query parameters:
+
+| Parameter | Default | Description |
+|---|---|---|
+| `return_url` | `https://localhost` | Redirect URL for redirect-based payment methods |
+| `currency` | `USD` | ISO 4217 currency code for the zero-auth session |
+
+The customer does not need to exist in the database when creating the session — useful for the "new customer" form which pre-generates a customer ID. The `/complete` endpoint does require the customer to exist (so call it after `POST /v1/customers`).
+
+> **Live environment:** `listRecurringDetails` uses `pal-live.adyen.com`. Configure `live_url_prefix` in Settings → Payments for the checkout API calls to route to the correct live region.

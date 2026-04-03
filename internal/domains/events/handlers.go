@@ -117,7 +117,7 @@ func (h *Handler) Backfill(c *fiber.Ctx) error {
 			continue
 		}
 
-		err = aggregation.NewSQL(aggregation.Sum, h.db).Ingest(c.UserContext(), *evt)
+		_, err = aggregation.NewSQL(aggregation.Sum, h.db).Ingest(c.UserContext(), *evt)
 		if err != nil {
 			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusInternalServerError,
 				Error: &domain.APIError{Code: "INTERNAL_ERROR", Message: err.Error()}}

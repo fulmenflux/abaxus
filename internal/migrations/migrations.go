@@ -122,15 +122,17 @@ CREATE TABLE IF NOT EXISTS api_keys (
 CREATE TABLE IF NOT EXISTS customers (
     id               TEXT PRIMARY KEY,
     name             TEXT NOT NULL,
-    billing_provider TEXT NOT NULL,
-    billing_env      TEXT NOT NULL,
-    billing_enc      TEXT NOT NULL,
+    billing_provider TEXT NOT NULL DEFAULT '',
     status           TEXT NOT NULL DEFAULT 'active',
     metadata         JSONB,
     currency         TEXT NOT NULL DEFAULT 'USD',
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- Migration: drop per-customer billing credential columns (now org-level via settings)
+ALTER TABLE customers DROP COLUMN IF EXISTS billing_enc;
+ALTER TABLE customers DROP COLUMN IF EXISTS billing_env;
+ALTER TABLE customers ALTER COLUMN billing_provider SET DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_customers_status   ON customers(status);
 CREATE INDEX IF NOT EXISTS idx_customers_provider ON customers(billing_provider);
 

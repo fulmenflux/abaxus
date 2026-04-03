@@ -92,6 +92,7 @@ func Build(app *container.App) *fiber.App {
 
 	sec.Post("/subscriptions", subsH.Create)
 	sec.Get("/subscriptions", subsH.List)
+	sec.Patch("/subscriptions/:id", subsH.Update)
 	sec.Post("/subscriptions/:id/amendments", subsH.CreateAmendment)
 	sec.Get("/subscriptions/:id/amendments", subsH.ListAmendments)
 	sec.Delete("/subscriptions/:id/amendments/:amendment_id", subsH.CancelAmendment)
@@ -107,8 +108,9 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/customers/:id", customersH.Get)
 	sec.Patch("/customers/:id", customersH.Update)
 	sec.Delete("/customers/:id", customersH.Delete)
-	sec.Post("/customers/:id/billing", customersH.ReplaceBilling)
 	sec.Post("/customers/:id/payment-methods", customersH.UpsertPaymentMethod)
+	sec.Post("/customers/:id/adyen-session", customersH.AdyenSession)
+	sec.Post("/customers/:id/adyen-session/complete", customersH.AdyenSessionComplete)
 	sec.Put("/customers/:id/logo", customersH.UploadLogo)
 	sec.Delete("/customers/:id/logo", customersH.DeleteLogo)
 
