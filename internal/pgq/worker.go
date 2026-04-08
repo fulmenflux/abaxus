@@ -45,7 +45,12 @@ func (w *Worker) Start(ctx context.Context, workerID string) {
 			w.log.Info().Str("worker_id", workerID).Msg("queue worker stopped")
 			return
 		case <-ticker.C:
-			if n := w.processBatch(ctx, workerID); n > 0 {
+			// Drain all available work before waiting for the next tick.
+			for {
+				n := w.processBatch(ctx, workerID)
+				if n == 0 {
+					break
+				}
 				w.log.Debug().Int("processed", n).Str("worker_id", workerID).Msg("queue batch processed")
 			}
 		}

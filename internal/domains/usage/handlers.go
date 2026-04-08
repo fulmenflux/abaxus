@@ -21,13 +21,15 @@ import (
 
 // Handler serves /v1/usage endpoints.
 type Handler struct {
+	repo UsageRepository
+	// db is retained specifically for aggregation.ParseSQL which requires an Executor.
 	db  *pgxpool.Pool
 	log zerolog.Logger
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	return &Handler{db: app.DB, log: app.Log}
+	return &Handler{repo: NewPostgresRepository(app.DB), db: app.DB, log: app.Log}
 }
 
 // Summary handles GET /v1/usage/summary — serves from materialised aggregates.
@@ -44,19 +46,9 @@ func (h *Handler) Summary(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", err.Error(), "")
 	}
 
-	var aggValue decimal.Decimal
-	var eventCount int64
-	var updatedAt time.Time
-
-	err = h.db.QueryRow(c.UserContext(),
-		`SELECT agg_value, event_count, updated_at FROM usage_aggregates
-		 WHERE customer_id = $1 AND metric_key = $2 AND period_start = $3`,
-		customerID, metricKey, periodStart,
-	).Scan(&aggValue, &eventCount, &updatedAt)
-
+	aggValue, _, updatedAt, err := h.repo.GetSummary(c.UserContext(), customerID, metricKey, periodStart)
 	if errors.Is(err, pgx.ErrNoRows) {
 		aggValue = decimal.Zero
-		eventCount = 0
 		updatedAt = time.Now().UTC()
 	} else if err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
@@ -100,9 +92,7 @@ func (h *Handler) Compute(c *fiber.Ctx) error {
 			"period_end must be ISO8601", "period_end")
 	}
 
-	var aggType string
-	err = h.db.QueryRow(c.UserContext(),
-		`SELECT aggregation_type FROM metrics WHERE key = $1`, req.MetricKey).Scan(&aggType)
+	aggType, err := h.repo.GetMetricAggregationType(c.UserContext(), req.MetricKey)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Metric not found", "metric_key")
 	}
@@ -111,6 +101,7 @@ func (h *Handler) Compute(c *fiber.Ctx) error {
 			"Failed to lookup metric", "")
 	}
 
+	// aggregation.ParseSQL requires an Executor (pgxpool satisfies this interface).
 	agg := aggregation.ParseSQL(aggType, h.db)
 	aggResult, err := agg.Aggregate(c.UserContext(), aggregation.AggregateParams{
 		CustomerID:     req.CustomerID,
@@ -123,34 +114,25 @@ func (h *Handler) Compute(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Computation failed", "")
 	}
-	value := aggResult.Value
-	eventCount := aggResult.EventCount
 
-	var lateCount int64
-	_ = h.db.QueryRow(c.UserContext(),
-		`SELECT COUNT(*) FROM events
-		 WHERE customer_id = $1 AND metric_key = $2
-		 AND timestamp >= $3 AND timestamp < $4 AND received_at > $4`,
-		req.CustomerID, req.MetricKey, periodStart, periodEnd,
-	).Scan(&lateCount)
+	lateCount, _ := h.repo.CountLateEvents(c.UserContext(), req.CustomerID, req.MetricKey, periodStart, periodEnd)
 
 	checksumData := fmt.Sprintf("%s|%s|%s|%s|%s|%d",
 		req.CustomerID, req.MetricKey,
 		periodStart.Format(time.RFC3339), periodEnd.Format(time.RFC3339),
-		value.String(), eventCount)
+		aggResult.Value.String(), aggResult.EventCount)
 
-	result := domain.UsageComputeResult{
+	return apperr.WriteJSON(c, fiber.StatusOK, domain.UsageComputeResult{
 		CustomerID:     req.CustomerID,
 		SubscriptionID: req.SubscriptionID,
 		MetricKey:      req.MetricKey,
 		PeriodStart:    periodStart,
 		PeriodEnd:      periodEnd,
-		Value:          value,
-		EventCount:     eventCount,
+		Value:          aggResult.Value,
+		EventCount:     aggResult.EventCount,
 		LateEventCount: lateCount,
 		Checksum:       idgen.SHA256Hex([]byte(checksumData)),
 		ComputedAt:     time.Now().UTC(),
 		Meta:           domain.UsageMeta{Consistency: config.ConsistencyExact},
-	}
-	return apperr.WriteJSON(c, fiber.StatusOK, result)
+	})
 }

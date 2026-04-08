@@ -1,0 +1,99 @@
+package entitlements
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type postgresEntitlementRepository struct {
+	db *pgxpool.Pool
+}
+
+// NewPostgresRepository returns an EntitlementRepository backed by PostgreSQL.
+func NewPostgresRepository(db *pgxpool.Pool) EntitlementRepository {
+	return &postgresEntitlementRepository{db: db}
+}
+
+func (r *postgresEntitlementRepository) ListActiveSubscriptions(ctx context.Context, customerID string) ([]ActiveSubscriptionRow, error) {
+	rows, err := r.db.Query(ctx,
+		`SELECT id, plan_id, plan_version
+		 FROM subscriptions
+		 WHERE customer_id = $1 AND status = 'active'
+		 ORDER BY created_at ASC`,
+		customerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var subs []ActiveSubscriptionRow
+	for rows.Next() {
+		var s ActiveSubscriptionRow
+		if err := rows.Scan(&s.ID, &s.PlanID, &s.PlanVersion); err != nil {
+			continue
+		}
+		subs = append(subs, s)
+	}
+	return subs, rows.Err()
+}
+
+func (r *postgresEntitlementRepository) ListDefinitionsForPlans(ctx context.Context, plans []PlanKey) ([]domain.EntitlementDefinition, error) {
+	if len(plans) == 0 {
+		return nil, nil
+	}
+
+	args := make([]any, 0, len(plans)*2)
+	placeholders := make([]string, 0, len(plans))
+	for i, p := range plans {
+		placeholders = append(placeholders, fmt.Sprintf("($%d,$%d)", i*2+1, i*2+2))
+		args = append(args, p.PlanID, p.PlanVersion)
+	}
+
+	query := `SELECT id, plan_id, plan_version, feature_key, display_name, type, value,
+	                 COALESCE(metric_key,''), created_at
+	          FROM entitlement_definitions
+	          WHERE (plan_id, plan_version) IN (` + strings.Join(placeholders, ",") + `)`
+
+	rows, err := r.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var defs []domain.EntitlementDefinition
+	for rows.Next() {
+		var d domain.EntitlementDefinition
+		if err := rows.Scan(
+			&d.ID, &d.PlanID, &d.PlanVersion,
+			&d.FeatureKey, &d.DisplayName, &d.Type, &d.Value,
+			&d.MetricKey, &d.CreatedAt,
+		); err != nil {
+			continue
+		}
+		defs = append(defs, d)
+	}
+	return defs, rows.Err()
+}
+
+func (r *postgresEntitlementRepository) SumCurrentUsage(ctx context.Context, customerID, metricKey string) (float64, error) {
+	now := time.Now().UTC()
+	periodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	periodEnd := periodStart.AddDate(0, 1, 0)
+
+	var val float64
+	err := r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(agg_value),0)
+		 FROM usage_aggregates
+		 WHERE customer_id  = $1
+		   AND metric_key   = $2
+		   AND period_start >= $3
+		   AND period_start <  $4`,
+		customerID, metricKey, periodStart, periodEnd,
+	).Scan(&val)
+	return val, err
+}

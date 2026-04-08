@@ -13,18 +13,17 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/gofiber/fiber/v2"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Handler serves /v1/api-keys.
 type Handler struct {
-	db    *pgxpool.Pool
+	repo  APIKeyRepository
 	audit *audit.Writer
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	return &Handler{db: app.DB, audit: app.Audit}
+	return &Handler{repo: NewPostgresRepository(app.DB), audit: app.Audit}
 }
 
 // Create handles POST /v1/api-keys.
@@ -52,11 +51,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	hash := idgen.HashKey(rawKey)
 	id := idgen.NewULID()
 
-	_, err := h.db.Exec(c.UserContext(),
-		`INSERT INTO api_keys (id, name, prefix, key_hash, key_type) VALUES ($1,$2,$3,$4,$5)`,
-		id, input.Name, prefix, hash, input.KeyType,
-	)
-	if err != nil {
+	if err := h.repo.Insert(c.UserContext(), id, input.Name, prefix, hash, input.KeyType); err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Failed to store key", "")
 	}
@@ -77,23 +72,9 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 
 // List handles GET /v1/api-keys.
 func (h *Handler) List(c *fiber.Ctx) error {
-	rows, err := h.db.Query(c.UserContext(),
-		`SELECT id, name, prefix, key_type, active, created_at
-		 FROM api_keys ORDER BY created_at DESC`,
-	)
+	keys, err := h.repo.List(c.UserContext())
 	if err != nil {
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
-			"Query failed", "")
-	}
-	defer rows.Close()
-
-	var keys []domain.APIKey
-	for rows.Next() {
-		var k domain.APIKey
-		if err := rows.Scan(&k.ID, &k.Name, &k.Prefix, &k.KeyType, &k.Active, &k.CreatedAt); err != nil {
-			continue
-		}
-		keys = append(keys, k)
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
 	}
 	return apperr.WriteJSON(c, fiber.StatusOK, map[string]any{"data": keys})
 }

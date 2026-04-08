@@ -2,29 +2,25 @@
 package metrics
 
 import (
-	"fmt"
-	"time"
-
 	"github.com/abaxus/abaxus-api/internal/aggregation"
 	"github.com/abaxus/abaxus-api/internal/apperr"
 	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/gofiber/fiber/v2"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"
 )
 
 // Handler serves /v1/metrics endpoints.
 type Handler struct {
-	db    *pgxpool.Pool
+	repo  MetricRepository
 	log   zerolog.Logger
 	audit *audit.Writer
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	return &Handler{db: app.DB, log: app.Log, audit: app.Audit}
+	return &Handler{repo: NewPostgresRepository(app.DB), log: app.Log, audit: app.Audit}
 }
 
 // Create handles POST /v1/metrics.
@@ -34,12 +30,11 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 		return nil
 	}
 	if m.Key == "" {
-		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
-			"key is required", "key")
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "key is required", "key")
 	}
 	if !aggregation.Type(m.AggregationType).IsValid() {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
-			fmt.Sprintf("aggregation_type must be one of: sum, count, max, min, last, unique_count, percentile"),
+			"aggregation_type must be one of: sum, count, max, min, last, unique_count, percentile",
 			"aggregation_type")
 	}
 	if m.ValueType == "" {
@@ -47,12 +42,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	}
 	m.Active = true
 
-	_, err := h.db.Exec(c.UserContext(),
-		`INSERT INTO metrics (key, display_name, aggregation_type, value_type, filterable_props)
-		 VALUES ($1,$2,$3,$4,$5)`,
-		m.Key, m.DisplayName, m.AggregationType, m.ValueType, m.FilterableProps,
-	)
-	if err != nil {
+	if err := h.repo.Insert(c.UserContext(), m); err != nil {
 		if isUniqueViolation(err) {
 			return apperr.WriteError(c, fiber.StatusConflict, "CONFLICT",
 				"Metric with this key already exists", "key")
@@ -68,31 +58,9 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 
 // List handles GET /v1/metrics.
 func (h *Handler) List(c *fiber.Ctx) error {
-	query := `SELECT key, display_name, aggregation_type, value_type,
-	           filterable_props, active, created_at FROM metrics`
-	var args []any
-	if c.Query("active") == "true" {
-		query += ` WHERE active = true`
-	}
-	query += ` ORDER BY key`
-
-	rows, err := h.db.Query(c.UserContext(), query, args...)
+	items, err := h.repo.List(c.UserContext(), c.Query("active") == "true")
 	if err != nil {
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
-			"Query failed", "")
-	}
-	defer rows.Close()
-
-	var items []domain.Metric
-	for rows.Next() {
-		var m domain.Metric
-		var createdAt time.Time
-		if err := rows.Scan(&m.Key, &m.DisplayName, &m.AggregationType, &m.ValueType,
-			&m.FilterableProps, &m.Active, &createdAt); err != nil {
-			continue
-		}
-		m.CreatedAt = createdAt.Format(time.RFC3339)
-		items = append(items, m)
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
 	}
 	if items == nil {
 		items = []domain.Metric{}
@@ -112,17 +80,13 @@ func (h *Handler) Update(c *fiber.Ctx) error {
 		return nil
 	}
 	if patch.DisplayName != nil {
-		if _, err := h.db.Exec(c.UserContext(),
-			`UPDATE metrics SET display_name = $1 WHERE key = $2`, *patch.DisplayName, key); err != nil {
-			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
-				"Update failed", "")
+		if err := h.repo.UpdateDisplayName(c.UserContext(), key, *patch.DisplayName); err != nil {
+			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Update failed", "")
 		}
 	}
 	if patch.FilterableProps != nil {
-		if _, err := h.db.Exec(c.UserContext(),
-			`UPDATE metrics SET filterable_props = $1 WHERE key = $2`, patch.FilterableProps, key); err != nil {
-			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
-				"Update failed", "")
+		if err := h.repo.UpdateFilterableProps(c.UserContext(), key, patch.FilterableProps); err != nil {
+			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Update failed", "")
 		}
 	}
 	h.audit.Log("metric.updated", "metric", key, nil)
@@ -132,34 +96,14 @@ func (h *Handler) Update(c *fiber.Ctx) error {
 // Delete handles DELETE /v1/metrics/:key (soft-delete).
 func (h *Handler) Delete(c *fiber.Ctx) error {
 	key := c.Params("key")
-	tag, err := h.db.Exec(c.UserContext(),
-		`UPDATE metrics SET active = false WHERE key = $1 AND active = true`, key)
+	found, err := h.repo.Deactivate(c.UserContext(), key)
 	if err != nil {
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
-			"Delete failed", "")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Delete failed", "")
 	}
-	if tag.RowsAffected() == 0 {
+	if !found {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND",
 			"Metric not found or already inactive", "key")
 	}
 	h.audit.Log("metric.deactivated", "metric", key, nil)
 	return apperr.WriteJSON(c, fiber.StatusOK, map[string]string{"status": "deactivated"})
-}
-
-func isUniqueViolation(err error) bool {
-	msg := err.Error()
-	return contains(msg, "duplicate key") || contains(msg, "unique")
-}
-
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (s == sub || len(s) > 0 && containsStr(s, sub))
-}
-
-func containsStr(s, sub string) bool {
-	for i := 0; i <= len(s)-len(sub); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }

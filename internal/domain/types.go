@@ -19,6 +19,9 @@ type APIError struct {
 	DocumentationURL string `json:"documentation_url,omitempty"`
 }
 
+// Error implements the error interface so *APIError can be returned as error.
+func (e *APIError) Error() string { return e.Message }
+
 type APIErrorResponse struct {
 	Error APIError `json:"error"`
 }

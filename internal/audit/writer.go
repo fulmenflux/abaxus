@@ -62,6 +62,9 @@ func (w *Writer) Log(eventType, entityType, entityID string, metadata map[string
 
 // LogAs is like Log but lets callers specify the actor (e.g. an API key ID).
 func (w *Writer) LogAs(actor, eventType, entityType, entityID string, metadata map[string]any) {
+	if w == nil {
+		return
+	}
 	if actor == "" {
 		actor = "system"
 	}
