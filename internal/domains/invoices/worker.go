@@ -23,7 +23,7 @@ func NewWorker(app *container.App) *Worker {
 	calc := Calculator(func(ctx context.Context, req domain.CalculateRequest) (*domain.CalculationResult, error) {
 		return pricing.Compute(ctx, app.DB, req)
 	})
-	svc := newInvoiceService(repo, calc, payments.NewService(app.DB, app.Cfg.EncryptionKey), app.Log)
+	svc := newInvoiceService(repo, calc, payments.NewService(app.DB, app.Cfg.Security.EncryptionKey), app.Log)
 	return &Worker{svc: svc, log: app.Log}
 }
 

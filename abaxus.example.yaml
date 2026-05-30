@@ -1,0 +1,123 @@
+# abaxus.example.yaml — Annotated reference for all configuration options.
+#
+# Usage:
+#   abaxus-api --config /etc/abaxus/abaxus.yaml
+#   abaxus-api --config-text "$(cat config-snippet.yaml)"
+#
+# Priority (highest → lowest):
+#   1. Environment variables   — always override YAML values
+#   2. YAML file / inline text — override built-in defaults
+#   3. Built-in defaults       — applied when a key is absent
+#
+# Sensitive values (keys, passwords) should be supplied via environment
+# variables or a secrets manager, not committed to this file.
+
+# ── HTTP server ───────────────────────────────────────────────────────────────
+server:
+  # TCP port the API listens on.
+  # Env: PORT
+  port: "8080"
+
+  # Zerolog level: trace | debug | info | warn | error | fatal | panic
+  # Env: LOG_LEVEL
+  log_level: info
+
+  # Comma-separated allowed CORS origins. Use "*" to allow all origins.
+  # Env: CORS_ORIGINS
+  cors_origins: "http://localhost:3000"
+
+# ── PostgreSQL ────────────────────────────────────────────────────────────────
+database:
+  # libpq-style connection string.
+  # Env: DATABASE_URL  (recommended — avoids committing credentials)
+  url: "postgres://abaxus:secret@localhost:5432/abaxus?sslmode=disable"
+
+# ── Security ──────────────────────────────────────────────────────────────────
+security:
+  # Shared secret used as the API Bearer token for machine-to-machine auth.
+  # Env: API_MASTER_KEY  (strongly recommended over YAML)
+  master_key: ""
+
+  # 32-byte hex-encoded AES-256 key for encrypting stored payment credentials.
+  # Generate with: openssl rand -hex 32
+  # Env: ENCRYPTION_KEY  (strongly recommended over YAML)
+  encryption_key: ""
+
+# ── Event pipeline ────────────────────────────────────────────────────────────
+events:
+  # Maximum number of events accepted in a single batch ingest request.
+  # Env: MAX_BATCH_SIZE
+  max_batch_size: 1000
+
+  # Sliding window (hours) for idempotency key retention.
+  # Keys older than this are purged by the background cleanup worker.
+  # Env: DEDUP_WINDOW_HOURS
+  dedup_window_hours: 24
+
+  # ── Event store ─────────────────────────────────────────────────────────────
+  store:
+    # Storage backend for event rows, aggregates, and idempotency keys.
+    # Env: EVENT_STORE_BACKEND
+    #
+    # postgres    — standard PostgreSQL (default)
+    # timescaledb — TimescaleDB with time_bucket() queries; drop-in for postgres
+    # clickhouse  — ClickHouse OLAP store; requires clickhouse.dsn and the
+    #               clickhouse-go/v2 driver blank-imported in your binary
+    backend: postgres
+
+    clickhouse:
+      # ClickHouse connection DSN.
+      # Env: CLICKHOUSE_DSN
+      dsn: "clickhouse://default:@localhost:9000/abaxus"
+
+      # Companion store for idempotency keys and usage aggregates.
+      # ClickHouse is not suited for transactional writes, so a Postgres-family
+      # store handles those operations.
+      # Env: CLICKHOUSE_META_BACKEND
+      # Accepted: postgres | timescaledb
+      meta_backend: postgres
+
+  # ── Internal event queue ─────────────────────────────────────────────────────
+  # Used between the REST ingest endpoint and the background aggregation worker.
+  queue:
+    # Env: QUEUE_BACKEND
+    #
+    # postgres — backed by the event_queue table (default; no extra infra)
+    # kafka    — backed by a Kafka topic; requires kafka.brokers
+    backend: postgres
+
+    kafka:
+      # Comma-separated broker addresses.
+      # Env: KAFKA_BROKERS
+      brokers: "kafka:9092"
+
+      # Topic for internal event messages.
+      # Env: KAFKA_TOPIC
+      topic: abaxus.events
+
+      # Consumer group for the aggregation worker.
+      # Env: KAFKA_CONSUMER_GROUP
+      consumer_group: abaxus-worker
+
+  # ── External ingest subscriber ───────────────────────────────────────────────
+  # Optionally consume events from an external Kafka topic in addition to
+  # (or instead of) the REST /v1/events/batch endpoint.
+  ingest_subscriber:
+    # Env: KAFKA_INGEST_TOPIC (non-empty value → backend auto-set to "kafka")
+    #
+    # noop  — disabled; the subscriber goroutine is a no-op (default)
+    # kafka — consume from an external topic; requires kafka.brokers
+    backend: noop
+
+    kafka:
+      # Broker list; falls back to events.queue.kafka.brokers when unset.
+      # Env: KAFKA_INGEST_BROKERS
+      brokers: ""
+
+      # External ingest topic name.
+      # Env: KAFKA_INGEST_TOPIC
+      topic: abaxus.ingest
+
+      # Consumer group for the ingest subscriber.
+      # Env: KAFKA_INGEST_CONSUMER_GROUP
+      consumer_group: abaxus-ingest

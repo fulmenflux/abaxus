@@ -13,10 +13,12 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
+	"github.com/abaxus/abaxus-api/internal/eventstore"
 	"github.com/abaxus/abaxus-api/internal/migrations"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/abaxus/abaxus-api/internal/pgdb"
 	"github.com/abaxus/abaxus-api/internal/pgq"
+	"github.com/abaxus/abaxus-api/internal/queue"
 	"github.com/abaxus/abaxus-api/internal/server"
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -128,18 +130,26 @@ func (s *E2ESuite) SetupSuite() {
 
 	// Build application container.
 	cfg := &config.Config{
-		DatabaseURL:      connStr,
-		APIMasterKey:     testMasterKey,
-		Port:             "0",
-		LogLevel:         "warn",
-		EncryptionKey:    testEncryptKey,
-		MaxBatchSize:     testMaxBatchSize,
-		DedupWindowHours: 24,
+		Database: config.DatabaseConfig{URL: connStr},
+		Security: config.SecurityConfig{
+			MasterKey:     testMasterKey,
+			EncryptionKey: testEncryptKey,
+		},
+		Server: config.ServerConfig{Port: "0", LogLevel: "warn"},
+		Events: config.EventsConfig{
+			MaxBatchSize:     testMaxBatchSize,
+			DedupWindowHours: 24,
+			Store:            config.StoreConfig{Backend: "postgres"},
+			Queue:            config.QueueConfig{Backend: "postgres"},
+			IngestSubscriber: config.SubscriberConfig{Backend: "noop"},
+		},
 	}
 	appContainer := &container.App{
-		Cfg:     cfg,
-		DB:      pool,
-		Metrics: getMetrics(),
+		Cfg:        cfg,
+		DB:         pool,
+		Metrics:    getMetrics(),
+		Queue:      queue.NewPostgres(pool),
+		EventStore: eventstore.NewPostgres(pool),
 	}
 
 	// Start queue worker in the background — processes ingested events.
@@ -208,20 +218,28 @@ func (s *E2ESuite) postMulti(path string, body, out any) {
 }
 
 // waitForEvents polls the events table until the expected count is reached
-// (or until the timeout elapses).
+// (or until the timeout elapses). Respects suite context cancellation.
 func (s *E2ESuite) waitForEvents(customerID string, want int) {
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		var count int
-		_ = s.db.QueryRow(s.ctx,
-			`SELECT COUNT(*) FROM events WHERE customer_id = $1`, customerID,
-		).Scan(&count)
-		if count >= want {
-			return
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			s.T().Fatalf("context cancelled while waiting for %d events for customer %s", want, customerID)
+		case <-deadline.C:
+			s.T().Fatalf("timed out waiting for %d events for customer %s", want, customerID)
+		case <-ticker.C:
+			var count int
+			_ = s.db.QueryRow(s.ctx,
+				`SELECT COUNT(*) FROM events WHERE customer_id = $1`, customerID,
+			).Scan(&count)
+			if count >= want {
+				return
+			}
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
-	s.T().Fatalf("timed out waiting for %d events for customer %s", want, customerID)
 }
 
 // ── Happy-flow test ───────────────────────────────────────────────────────────

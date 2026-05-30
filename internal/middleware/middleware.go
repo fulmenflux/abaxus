@@ -32,7 +32,7 @@ func New(app *container.App) *Middleware {
 		db:        app.DB,
 		log:       app.Log,
 		metrics:   app.Metrics,
-		masterKey: app.Cfg.APIMasterKey,
+		masterKey: app.Cfg.Security.MasterKey,
 	}
 }
 

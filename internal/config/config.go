@@ -1,12 +1,28 @@
 // Package config holds application configuration and all shared constants.
+//
+// Configuration is layered: YAML file (or inline text) provides the base;
+// environment variables override individual fields on top.  Only the merged,
+// validated result is exposed to the rest of the application.
+//
+// Usage:
+//
+//	// Pure env-var mode (backward-compatible with v1):
+//	cfg, err := config.LoadConfig()
+//
+//	// YAML file + env overrides:
+//	cfg, err := config.Load("/etc/abaxus/abaxus.yaml", "")
+//
+//	// Inline YAML + env overrides (useful in tests or Helm value injection):
+//	cfg, err := config.Load("", yamlString)
 package config
 
 import (
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -29,61 +45,221 @@ const (
 	QueueClaimDuration = 5 * time.Minute
 )
 
-// ── Config ────────────────────────────────────────────────────────────────────
+// ── Nested config types ───────────────────────────────────────────────────────
 
-// Config holds all application configuration derived from environment variables.
+// ServerConfig holds HTTP server and observability settings.
+type ServerConfig struct {
+	// Port is the TCP port the HTTP server listens on. Defaults to "8080".
+	Port string `yaml:"port"`
+	// LogLevel is one of: trace, debug, info, warn, error, fatal, panic.
+	LogLevel string `yaml:"log_level"`
+	// CORSOrigins is a comma-separated list of allowed origins. "*" permits all.
+	CORSOrigins string `yaml:"cors_origins"`
+}
+
+// DatabaseConfig holds PostgreSQL connection settings.
+type DatabaseConfig struct {
+	// URL is the libpq-style connection string, e.g.
+	// "postgres://user:pass@host:5432/db?sslmode=disable".
+	URL string `yaml:"url"`
+}
+
+// SecurityConfig holds authentication and encryption credentials.
+type SecurityConfig struct {
+	// MasterKey is the shared secret for API authentication (Bearer token).
+	MasterKey string `yaml:"master_key"`
+	// EncryptionKey is a 32-byte hex-encoded AES-256 key used to encrypt
+	// stored payment credentials.
+	EncryptionKey string `yaml:"encryption_key"`
+}
+
+// KafkaConfig holds Kafka broker connection parameters.
+// It is reused by both QueueConfig and SubscriberConfig.
+type KafkaConfig struct {
+	// Brokers is a comma-separated list of broker addresses, e.g. "kafka:9092".
+	Brokers string `yaml:"brokers"`
+	// Topic is the Kafka topic name.
+	Topic string `yaml:"topic"`
+	// ConsumerGroup is the consumer group ID.
+	ConsumerGroup string `yaml:"consumer_group"`
+}
+
+// ClickhouseConfig holds ClickHouse-specific settings.
+type ClickhouseConfig struct {
+	// DSN is the ClickHouse connection string, e.g.
+	// "clickhouse://user:pass@host:9000/db".
+	DSN string `yaml:"dsn"`
+	// MetaBackend selects the companion store for idempotency keys and
+	// aggregates that ClickHouse cannot manage transactionally.
+	// Accepted values: "postgres" | "timescaledb". Defaults to "postgres".
+	MetaBackend string `yaml:"meta_backend"`
+}
+
+// StoreConfig selects the event storage backend.
+type StoreConfig struct {
+	// Backend selects the implementation:
+	//   "postgres"    — standard PostgreSQL (default)
+	//   "timescaledb" — TimescaleDB with time_bucket queries
+	//   "clickhouse"  — ClickHouse analytics store (requires Clickhouse.DSN)
+	Backend    string           `yaml:"backend"`
+	Clickhouse ClickhouseConfig `yaml:"clickhouse"`
+}
+
+// QueueConfig selects the internal event queue used between ingest and worker.
+type QueueConfig struct {
+	// Backend selects the implementation:
+	//   "postgres" — backed by the event_queue table (default)
+	//   "kafka"    — backed by a Kafka topic (requires Kafka.Brokers)
+	Backend string      `yaml:"backend"`
+	Kafka   KafkaConfig `yaml:"kafka"`
+}
+
+// SubscriberConfig selects the optional external ingest subscriber.
+// When enabled, the API consumes events from an external topic in addition to
+// (or instead of) the REST ingest endpoint.
+type SubscriberConfig struct {
+	// Backend selects the implementation:
+	//   "noop"  — disabled; Subscribe blocks until context is cancelled (default)
+	//   "kafka" — consumes from an external Kafka topic
+	Backend string      `yaml:"backend"`
+	Kafka   KafkaConfig `yaml:"kafka"`
+}
+
+// EventsConfig groups all event-pipeline settings.
+type EventsConfig struct {
+	// MaxBatchSize is the maximum number of events accepted in a single
+	// batch ingest request. Defaults to 1000.
+	MaxBatchSize int `yaml:"max_batch_size"`
+	// DedupWindowHours is the sliding window (in hours) for idempotency key
+	// retention. Keys older than the window are purged by the cleanup worker.
+	// Defaults to 24.
+	DedupWindowHours int `yaml:"dedup_window_hours"`
+
+	// Store selects the event storage backend.
+	Store StoreConfig `yaml:"store"`
+	// Queue selects the internal event queue.
+	Queue QueueConfig `yaml:"queue"`
+	// IngestSubscriber selects the optional external ingest source.
+	IngestSubscriber SubscriberConfig `yaml:"ingest_subscriber"`
+}
+
+// Config is the top-level application configuration.
+// It is populated from an optional YAML source, then overridden by
+// environment variables, and finally validated before use.
 type Config struct {
-	DatabaseURL      string
-	APIMasterKey     string
-	Port             string
-	LogLevel         string
-	EncryptionKey    string
-	MaxBatchSize     int
-	DedupWindowHours int
-	CORSOrigins      string // comma-separated allowed origins; "*" allows all
+	Server   ServerConfig   `yaml:"server"`
+	Database DatabaseConfig `yaml:"database"`
+	Security SecurityConfig `yaml:"security"`
+	Events   EventsConfig   `yaml:"events"`
 }
 
-// LoadConfig reads required environment variables and fails fast on missing ones.
-func LoadConfig() (*Config, error) {
-	cfg := &Config{
-		DatabaseURL:      os.Getenv("DATABASE_URL"),
-		APIMasterKey:     os.Getenv("API_MASTER_KEY"),
-		Port:             EnvOrDefault("PORT", DefaultPort),
-		LogLevel:         EnvOrDefault("LOG_LEVEL", DefaultLogLevel),
-		EncryptionKey:    os.Getenv("ENCRYPTION_KEY"),
-		MaxBatchSize:     EnvIntOrDefault("MAX_BATCH_SIZE", DefaultMaxBatchSize),
-		DedupWindowHours: EnvIntOrDefault("DEDUP_WINDOW_HOURS", DefaultDedupWindowHours),
-		CORSOrigins:      EnvOrDefault("CORS_ORIGINS", "http://localhost:3000"),
-	}
+// ── Defaults ──────────────────────────────────────────────────────────────────
 
-	var missing []string
-	if cfg.DatabaseURL == "" {
-		missing = append(missing, "DATABASE_URL")
+// defaults returns a Config pre-filled with production-safe defaults.
+// YAML or env values overlay these at load time.
+func defaults() Config {
+	return Config{
+		Server: ServerConfig{
+			Port:        DefaultPort,
+			LogLevel:    DefaultLogLevel,
+			CORSOrigins: "http://localhost:3000",
+		},
+		Events: EventsConfig{
+			MaxBatchSize:     DefaultMaxBatchSize,
+			DedupWindowHours: DefaultDedupWindowHours,
+			Store: StoreConfig{
+				Backend: "postgres",
+				Clickhouse: ClickhouseConfig{
+					MetaBackend: "postgres",
+				},
+			},
+			Queue: QueueConfig{
+				Backend: "postgres",
+				Kafka: KafkaConfig{
+					Topic:         "abaxus.events",
+					ConsumerGroup: "abaxus-worker",
+				},
+			},
+			IngestSubscriber: SubscriberConfig{
+				Backend: "noop",
+				Kafka: KafkaConfig{
+					Topic:         "abaxus.ingest",
+					ConsumerGroup: "abaxus-ingest",
+				},
+			},
+		},
 	}
-	if cfg.APIMasterKey == "" {
-		missing = append(missing, "API_MASTER_KEY")
-	}
-	if cfg.EncryptionKey == "" {
-		missing = append(missing, "ENCRYPTION_KEY")
-	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("missing required environment variables: %s", strings.Join(missing, ", "))
-	}
-	return cfg, nil
 }
 
-func EnvOrDefault(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
-}
+// ── Loaders ───────────────────────────────────────────────────────────────────
 
-func EnvIntOrDefault(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
+// Load is the primary entry point. It builds Config in three steps:
+//
+//  1. Start from sensible defaults.
+//  2. If yamlPath is non-empty, unmarshal the file; else if yamlText is
+//     non-empty, unmarshal the string. Fields absent from the YAML document
+//     retain their default values.
+//  3. Apply environment variable overrides (env always wins).
+//  4. Validate required fields.
+//
+// When both yamlPath and yamlText are empty, Load behaves identically to the
+// v1 LoadConfig() — pure environment variable configuration.
+func Load(yamlPath, yamlText string) (*Config, error) {
+	cfg := defaults()
+
+	switch {
+	case yamlPath != "":
+		data, err := os.ReadFile(yamlPath)
+		if err != nil {
+			return nil, fmt.Errorf("config: read %q: %w", yamlPath, err)
+		}
+		if err := yaml.Unmarshal(data, &cfg); err != nil {
+			return nil, fmt.Errorf("config: parse %q: %w", yamlPath, err)
+		}
+	case yamlText != "":
+		if err := yaml.Unmarshal([]byte(yamlText), &cfg); err != nil {
+			return nil, fmt.Errorf("config: parse inline YAML: %w", err)
 		}
 	}
-	return def
+
+	applyEnv(&cfg)
+
+	if err := validate(&cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// LoadConfig is kept for backward compatibility. It loads configuration
+// exclusively from environment variables (no YAML).
+func LoadConfig() (*Config, error) {
+	return Load("", "")
+}
+
+// ── Validation ────────────────────────────────────────────────────────────────
+
+func validate(cfg *Config) error {
+	var missing []string
+	if cfg.Database.URL == "" {
+		missing = append(missing, "DATABASE_URL / database.url")
+	}
+	if cfg.Security.MasterKey == "" {
+		missing = append(missing, "API_MASTER_KEY / security.master_key")
+	}
+	if cfg.Security.EncryptionKey == "" {
+		missing = append(missing, "ENCRYPTION_KEY / security.encryption_key")
+	}
+	if cfg.Events.Queue.Backend == "kafka" && cfg.Events.Queue.Kafka.Brokers == "" {
+		missing = append(missing, "KAFKA_BROKERS / events.queue.kafka.brokers")
+	}
+	if cfg.Events.IngestSubscriber.Backend == "kafka" && cfg.Events.IngestSubscriber.Kafka.Brokers == "" {
+		missing = append(missing, "KAFKA_BROKERS or KAFKA_INGEST_BROKERS / events.ingest_subscriber.kafka.brokers")
+	}
+	if cfg.Events.Store.Backend == "clickhouse" && cfg.Events.Store.Clickhouse.DSN == "" {
+		missing = append(missing, "CLICKHOUSE_DSN / events.store.clickhouse.dsn")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required configuration: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }

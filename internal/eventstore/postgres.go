@@ -1,0 +1,173 @@
+package eventstore
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/abaxus/abaxus-api/internal/aggregation"
+	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// PostgresStore is the EventStore implementation for standard PostgreSQL.
+// It satisfies the EventStore interface and is safe for concurrent use.
+type PostgresStore struct {
+	db *pgxpool.Pool
+}
+
+// NewPostgres returns a PostgresStore backed by the given connection pool.
+func NewPostgres(db *pgxpool.Pool) *PostgresStore {
+	return &PostgresStore{db: db}
+}
+
+func (s *PostgresStore) Ingest(ctx context.Context, evt domain.Event) (bool, error) {
+	return aggregation.NewSQL(aggregation.Sum, s.db).Ingest(ctx, evt)
+}
+
+func (s *PostgresStore) UpsertAggregate(ctx context.Context, evt domain.Event, periodStart, periodEnd time.Time) error {
+	_, err := s.db.Exec(ctx,
+		`INSERT INTO usage_aggregates
+		 (customer_id, metric_key, period_start, period_end, agg_value, event_count, updated_at)
+		 VALUES ($1,$2,$3,$4,$5,1,NOW())
+		 ON CONFLICT (customer_id, metric_key, period_start) DO UPDATE
+		 SET agg_value   = usage_aggregates.agg_value + EXCLUDED.agg_value,
+		     event_count = usage_aggregates.event_count + 1,
+		     updated_at  = NOW()`,
+		evt.CustomerID, evt.MetricKey, periodStart, periodEnd, evt.Value,
+	)
+	return err
+}
+
+func (s *PostgresStore) CheckIdempotency(ctx context.Context, keyHash string) (bool, string, error) {
+	var eventID string
+	err := s.db.QueryRow(ctx,
+		`SELECT event_id FROM idempotency_keys WHERE key_hash = $1`, keyHash,
+	).Scan(&eventID)
+	if err == pgx.ErrNoRows {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	return true, eventID, nil
+}
+
+func (s *PostgresStore) StoreIdempotencyKey(ctx context.Context, keyHash, eventID string) error {
+	_, err := s.db.Exec(ctx,
+		`INSERT INTO idempotency_keys (key_hash, event_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
+		keyHash, eventID,
+	)
+	return err
+}
+
+func (s *PostgresStore) DeleteExpiredIdempotencyKeys(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := s.db.Exec(ctx, `DELETE FROM idempotency_keys WHERE created_at < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
+func (s *PostgresStore) InvalidateAggregates(ctx context.Context, customerID, metricKey string, periodStart time.Time) error {
+	_, err := s.db.Exec(ctx,
+		`DELETE FROM usage_aggregates WHERE customer_id = $1 AND metric_key = $2 AND period_start = $3`,
+		customerID, metricKey, periodStart,
+	)
+	return err
+}
+
+func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.Event, error) {
+	query := `SELECT id, customer_id, subscription_id, metric_key, value,
+	           timestamp, received_at, properties, idempotency_key
+	          FROM events WHERE 1=1`
+	args := []any{}
+	idx := 1
+
+	if f.CustomerID != "" {
+		query += fmt.Sprintf(` AND customer_id = $%d`, idx)
+		args = append(args, f.CustomerID)
+		idx++
+	}
+	if f.MetricKey != "" {
+		query += fmt.Sprintf(` AND metric_key = $%d`, idx)
+		args = append(args, f.MetricKey)
+		idx++
+	}
+	if f.TimestampFrom != nil {
+		query += fmt.Sprintf(` AND timestamp >= $%d`, idx)
+		args = append(args, *f.TimestampFrom)
+		idx++
+	}
+	if f.TimestampTo != nil {
+		query += fmt.Sprintf(` AND timestamp < $%d`, idx)
+		args = append(args, *f.TimestampTo)
+		idx++
+	}
+	if f.Cursor != "" {
+		query += fmt.Sprintf(` AND id > $%d`, idx)
+		args = append(args, f.Cursor)
+		idx++
+	}
+	query += fmt.Sprintf(` ORDER BY id ASC LIMIT $%d`, idx)
+	args = append(args, f.Limit+1)
+
+	rows, err := s.db.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var evts []domain.Event
+	for rows.Next() {
+		var ev domain.Event
+		if err := rows.Scan(&ev.EventID, &ev.CustomerID, &ev.SubscriptionID, &ev.MetricKey,
+			&ev.Value, &ev.Timestamp, &ev.ReceivedAt, &ev.Properties, &ev.IdempotencyKey); err != nil {
+			continue
+		}
+		evts = append(evts, ev)
+	}
+	return evts, rows.Err()
+}
+
+func (s *PostgresStore) Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error) {
+	// Granularity is pre-validated by the service layer — safe to interpolate.
+	q := fmt.Sprintf(`
+		SELECT date_trunc('%s', timestamp) AS bucket,
+		       COUNT(*)                    AS count,
+		       COALESCE(SUM(value), 0)     AS total_value
+		FROM events
+		WHERE timestamp >= $1 AND timestamp < $2
+	`, f.Granularity)
+	args := []any{f.From, f.To}
+	if f.CustomerID != "" {
+		q += fmt.Sprintf(` AND customer_id = $%d`, len(args)+1)
+		args = append(args, f.CustomerID)
+	}
+	q += ` GROUP BY bucket ORDER BY bucket ASC`
+
+	rows, err := s.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var buckets []domain.HistogramBucket
+	for rows.Next() {
+		var b domain.HistogramBucket
+		var bucket time.Time
+		if err := rows.Scan(&bucket, &b.Count, &b.TotalValue); err != nil {
+			continue
+		}
+		b.Date = bucket.Format("2006-01-02")
+		buckets = append(buckets, b)
+	}
+	return buckets, rows.Err()
+}
+
+func (s *PostgresStore) QueueDepth(ctx context.Context) int64 {
+	var depth int64
+	_ = s.db.QueryRow(ctx, `SELECT COUNT(*) FROM event_queue WHERE status = 'pending'`).Scan(&depth)
+	return depth
+}

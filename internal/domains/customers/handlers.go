@@ -25,7 +25,7 @@ type Handler struct {
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
 	repo := NewPostgresRepository(app.DB)
-	svc := newCustomerService(repo, app.Cfg.EncryptionKey)
+	svc := newCustomerService(repo, app.Cfg.Security.EncryptionKey)
 	return &Handler{
 		svc:         svc,
 		log:         app.Log,

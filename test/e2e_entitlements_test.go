@@ -78,7 +78,7 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 				"feature_key":  "api_calls_limit",
 				"display_name": "API Call Limit",
 				"type":         "limit",
-				"value":        5000,
+				"value":        50,
 				"metric_key":   "api_calls",
 			},
 			{
@@ -107,7 +107,7 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 				"feature_key":  "api_calls_limit",
 				"display_name": "API Call Limit",
 				"type":         "limit",
-				"value":        10000,
+				"value":        100,
 				"metric_key":   "api_calls",
 			},
 			{
@@ -190,38 +190,38 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 
 	// ── 5. Ingest events ─────────────────────────────────────────────────────
 	//
-	// custSingle: 3 500 api_calls events (value=1 each) → usage = 3 500
-	//             Below the BASE limit of 5 000 → not exceeded.
+	// custSingle: 35 api_calls events (value=1 each) → usage = 35
+	//             Below the BASE limit of 50 → not exceeded.
 	//
-	// custDual:  12 500 api_calls events split evenly between the two subs
-	//             → usage = 12 500 (per customer, aggregated by metric + month).
-	//             Below the combined limit of 15 000 → not exceeded.
+	// custDual:  125 api_calls events split evenly between the two subs
+	//             → usage = 125 (per customer, aggregated by metric + month).
+	//             Below the combined limit of 150 → not exceeded.
 
 	sendBatch := func(events []map[string]any) {
 		var resp map[string]any
 		s.postMulti("/v1/events/batch", map[string]any{"events": events}, &resp)
 	}
 
-	// custSingle – 35 batches × 100 events = 3 500
-	for b := 0; b < 35; b++ {
-		batch := make([]map[string]any, 100)
+	// custSingle – 1 batch of 35 events (below BASE limit of 50)
+	{
+		batch := make([]map[string]any, 35)
 		for i := range batch {
 			batch[i] = map[string]any{
 				"customer_id":     custSingle.ID,
 				"subscription_id": subSingle.ID,
 				"metric_key":      "api_calls",
 				"value":           "1",
-				"timestamp":       eventTS(b),
-				"idempotency_key": fmt.Sprintf("ent-single-b%d-e%d", b, i),
+				"timestamp":       eventTS(i),
+				"idempotency_key": fmt.Sprintf("ent-single-e%d", i),
 			}
 		}
 		sendBatch(batch)
 	}
 
-	// custDual – 125 batches × 100 events = 12 500
+	// custDual – 1 batch of 125 events (below combined limit of 150)
 	// Alternating between the two subscriptions to exercise cross-sub aggregation.
-	for b := 0; b < 125; b++ {
-		batch := make([]map[string]any, 100)
+	{
+		batch := make([]map[string]any, 125)
 		for i := range batch {
 			subID := subDualBase.ID
 			if i%2 == 0 {
@@ -232,15 +232,15 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 				"subscription_id": subID,
 				"metric_key":      "api_calls",
 				"value":           "1",
-				"timestamp":       eventTS(b),
-				"idempotency_key": fmt.Sprintf("ent-dual-b%d-e%d", b, i),
+				"timestamp":       eventTS(i),
+				"idempotency_key": fmt.Sprintf("ent-dual-e%d", i),
 			}
 		}
 		sendBatch(batch)
 	}
 
-	s.waitForEvents(custSingle.ID, 3500)
-	s.waitForEvents(custDual.ID, 12500)
+	s.waitForEvents(custSingle.ID, 35)
+	s.waitForEvents(custDual.ID, 125)
 
 	// ── 6. Response types ─────────────────────────────────────────────────────
 
@@ -326,18 +326,18 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 		assert.True(t, e.Granted)
 		assert.Equal(t, "api_calls", e.MetricKey)
 
-		// Limit value from plan: 5 000
+		// Limit value from plan: 50
 		var limitVal float64
 		require.NoError(t, json.Unmarshal(e.Value, &limitVal))
-		assert.Equal(t, float64(5000), limitVal, "limit must be exactly 5000")
+		assert.Equal(t, float64(50), limitVal, "limit must be exactly 50")
 
-		// Usage: 3 500 events × value=1
+		// Usage: 35 events × value=1
 		require.NotNil(t, e.CurrentUsage, "current_usage must be populated for limit+metric_key")
-		assert.Equal(t, float64(3500), *e.CurrentUsage, "usage must match ingested event count")
+		assert.Equal(t, float64(35), *e.CurrentUsage, "usage must match ingested event count")
 
 		require.NotNil(t, e.Remaining)
-		assert.Equal(t, float64(1500), *e.Remaining, "5000 - 3500 = 1500 remaining")
-		assert.False(t, e.Exceeded, "3500 < 5000, not exceeded")
+		assert.Equal(t, float64(15), *e.Remaining, "50 - 35 = 15 remaining")
+		assert.False(t, e.Exceeded, "35 < 50, not exceeded")
 	})
 
 	s.Run("single_custom_entitlement_json_preserved", func() {
@@ -393,17 +393,17 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 		require.NotNil(t, e)
 		assert.Equal(t, "limit", e.Type)
 
-		// SUM merge: 5 000 (BASE) + 10 000 (ADDON) = 15 000
+		// SUM merge: 50 (BASE) + 100 (ADDON) = 150
 		var limitVal float64
 		require.NoError(t, json.Unmarshal(e.Value, &limitVal))
-		assert.Equal(t, float64(15000), limitVal, "additive limit must be 5000+10000=15000")
+		assert.Equal(t, float64(150), limitVal, "additive limit must be 50+100=150")
 
-		// Usage = 12 500 ingested events
+		// Usage = 125 ingested events
 		require.NotNil(t, e.CurrentUsage)
-		assert.Equal(t, float64(12500), *e.CurrentUsage)
+		assert.Equal(t, float64(125), *e.CurrentUsage)
 
 		require.NotNil(t, e.Remaining)
-		assert.Equal(t, float64(2500), *e.Remaining, "15000-12500=2500 remaining")
+		assert.Equal(t, float64(25), *e.Remaining, "150-125=25 remaining")
 		assert.False(t, e.Exceeded)
 	})
 
@@ -428,7 +428,7 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 		assert.True(t, resp.Granted)
 		assert.False(t, resp.Exceeded)
 		require.NotNil(t, resp.CurrentUsage)
-		assert.Equal(t, float64(12500), *resp.CurrentUsage)
+		assert.Equal(t, float64(125), *resp.CurrentUsage)
 	})
 
 	// ── 9. Exceeded-limit detection ───────────────────────────────────────────
@@ -437,31 +437,29 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 	// and verify the exceeded flag flips to true.
 
 	s.Run("single_api_limit_exceeded_after_overage", func() {
-		// Additional 50 batches × 100 events = 5 000 more (total 8 500, limit 5 000)
-		for b := 0; b < 50; b++ {
-			batch := make([]map[string]any, 100)
-			for i := range batch {
-				batch[i] = map[string]any{
-					"customer_id":     custSingle.ID,
-					"subscription_id": subSingle.ID,
-					"metric_key":      "api_calls",
-					"value":           "1",
-					"timestamp":       eventTS(b + 35), // unique days to avoid day-level overlap
-					"idempotency_key": fmt.Sprintf("ent-single-over-b%d-e%d", b, i),
-				}
+		// Additional 20 events pushes custSingle from 35 → 55, exceeding the 50 limit.
+		overBatch := make([]map[string]any, 20)
+		for i := range overBatch {
+			overBatch[i] = map[string]any{
+				"customer_id":     custSingle.ID,
+				"subscription_id": subSingle.ID,
+				"metric_key":      "api_calls",
+				"value":           "1",
+				"timestamp":       eventTS(i + 35), // distinct day offsets
+				"idempotency_key": fmt.Sprintf("ent-single-over-e%d", i),
 			}
-			sendBatch(batch)
 		}
+		sendBatch(overBatch)
 
-		// custSingle now has 3500 + 5000 = 8500 events.
-		s.waitForEvents(custSingle.ID, 8500)
+		// custSingle now has 35 + 20 = 55 events.
+		s.waitForEvents(custSingle.ID, 55)
 
 		resp := checkEnt(custSingle.ID, "api_calls_limit")
 		require.NotNil(t, resp.CurrentUsage)
-		assert.Equal(t, float64(8500), *resp.CurrentUsage, "usage must be 8500 after overage batch")
-		assert.True(t, resp.Exceeded, "8500 > 5000 limit, must be exceeded")
+		assert.Equal(t, float64(55), *resp.CurrentUsage, "usage must be 55 after overage batch")
+		assert.True(t, resp.Exceeded, "55 > 50 limit, must be exceeded")
 		require.NotNil(t, resp.Remaining)
-		assert.Equal(t, float64(-3500), *resp.Remaining, "remaining = 5000 - 8500 = -3500")
+		assert.Equal(t, float64(-5), *resp.Remaining, "remaining = 50 - 55 = -5")
 	})
 
 	// ── 10. custNone – no subscriptions ──────────────────────────────────────

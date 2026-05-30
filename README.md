@@ -235,6 +235,40 @@ Same shape as batch. Writes directly to the `events` table (bypasses the queue) 
 
 > **`idempotency_key` is mandatory** on all event paths. The system stores a hash and silently skips duplicates — safe to retry on any network failure.
 
+### Kafka ingest subscriber (optional)
+
+As an alternative (or complement) to the REST endpoints, abaxus-api can subscribe directly to an external Kafka topic and ingest events from it. This is useful when your system already emits usage events onto a bus and you want to avoid adding an HTTP fan-out step.
+
+**Enable by setting:**
+
+| Variable | Required | Description |
+|---|---|---|
+| `KAFKA_INGEST_TOPIC` | Yes (to enable) | Topic name to consume from, e.g. `usage.events` |
+| `KAFKA_BROKERS` | Yes | Comma-separated broker list, e.g. `kafka:9092` |
+| `KAFKA_INGEST_CONSUMER_GROUP` | No | Consumer group name (default: `abaxus-ingest`) |
+
+When `KAFKA_INGEST_TOPIC` is not set, the subscriber is disabled and no Kafka connection is opened.
+
+**Message format** — each Kafka message value must be a JSON object with the same fields as `POST /v1/events`:
+
+```json
+{
+  "customer_id": "cust_acme",
+  "subscription_id": "sub_xxx",
+  "metric_key": "api_calls",
+  "value": "1",
+  "timestamp": "2026-03-17T14:00:00Z",
+  "idempotency_key": "evt_acme_req_abc123"
+}
+```
+
+**Processing guarantees:**
+
+- Messages pass through the same `EventService.Ingest()` pipeline as the REST endpoint — validation, deduplication, and queue enqueue are identical.
+- A message that fails validation or whose `idempotency_key` is a duplicate is routed to `<topic>-dlq` (the dead-letter topic) and the offset is committed — it is not redelivered.
+- The Kafka ingest consumer group (`abaxus-ingest`) is separate from the internal processing consumer group (`abaxus-worker`) so both workers can run independently against the same or different topics.
+- The REST endpoints remain active alongside the subscriber. Deduplication via `idempotency_key` makes it safe to publish to both paths simultaneously.
+
 | Endpoint | Description |
 |---|---|
 | `POST /v1/events` | Ingest a single event |

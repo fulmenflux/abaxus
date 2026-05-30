@@ -22,6 +22,12 @@ func newEventService(repo EventRepository, metrics *observability.Metrics) Event
 	return &eventService{repo: repo, metrics: metrics}
 }
 
+// NewEventService is the exported constructor for use outside this package
+// (e.g. the ingest subscriber worker).
+func NewEventService(repo EventRepository, metrics *observability.Metrics) EventService {
+	return newEventService(repo, metrics)
+}
+
 func (s *eventService) Ingest(ctx context.Context, input domain.EventInput) (string, bool, error) {
 	evt, apiErr := validateInput(input)
 	if apiErr != nil {

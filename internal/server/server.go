@@ -40,7 +40,7 @@ func Build(app *container.App) *fiber.App {
 	mw := middleware.New(app)
 
 	fiberApp.Use(cors.New(cors.Config{
-		AllowOrigins: app.Cfg.CORSOrigins,
+		AllowOrigins: app.Cfg.Server.CORSOrigins,
 		AllowHeaders: "Origin, Content-Type, Authorization, X-Request-ID",
 		AllowMethods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
 	}))

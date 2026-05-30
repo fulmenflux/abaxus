@@ -24,13 +24,13 @@ type Handler struct {
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	repo := NewPostgresRepository(app.DB)
+	repo := NewRepository(app.EventStore, app.Queue)
 	svc := newEventService(repo, app.Metrics)
 	return &Handler{
 		svc:          svc,
 		log:          app.Log,
 		metrics:      app.Metrics,
-		maxBatchSize: app.Cfg.MaxBatchSize,
+		maxBatchSize: app.Cfg.Events.MaxBatchSize,
 	}
 }
 

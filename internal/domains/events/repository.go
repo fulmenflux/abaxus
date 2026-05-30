@@ -5,12 +5,14 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/eventstore"
 )
 
 // EventRepository defines data access operations for the events domain.
-// The Postgres implementation lives in repository_postgres.go. Future
-// back-ends (ClickHouse for hot-path ingestion, TimescaleDB for time-series
-// analytics) implement this same interface without touching handler or service code.
+// The generic implementation lives in repository_postgres.go and is backed
+// by an EventStore (see internal/eventstore). Swapping the storage backend
+// (Postgres → TimescaleDB → ClickHouse) requires only a one-line change in
+// main.go — handler and service code are unaffected.
 type EventRepository interface {
 	// CheckIdempotency returns (true, existingID, nil) if the key was seen before.
 	CheckIdempotency(ctx context.Context, key string) (isDup bool, existingID string, err error)
@@ -28,20 +30,9 @@ type EventRepository interface {
 	Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error)
 }
 
-// ListFilter holds query parameters for event listing.
-type ListFilter struct {
-	CustomerID    string
-	MetricKey     string
-	Cursor        string
-	TimestampFrom *time.Time
-	TimestampTo   *time.Time
-	Limit         int
-}
+// ListFilter is an alias for eventstore.ListFilter. Using the same underlying
+// type means no conversion is needed when passing values to the EventStore.
+type ListFilter = eventstore.ListFilter
 
-// HistogramFilter holds query parameters for histogram queries.
-type HistogramFilter struct {
-	From        time.Time
-	To          time.Time
-	Granularity string // pre-validated: "day" | "week" | "month"
-	CustomerID  string
-}
+// HistogramFilter is an alias for eventstore.HistogramFilter.
+type HistogramFilter = eventstore.HistogramFilter

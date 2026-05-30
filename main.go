@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"flag"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,59 +15,132 @@ import (
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domains/invoices"
 	"github.com/abaxus/abaxus-api/internal/domains/subscriptions"
+	"github.com/abaxus/abaxus-api/internal/eventstore"
 	"github.com/abaxus/abaxus-api/internal/migrations"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/abaxus/abaxus-api/internal/payments"
 	"github.com/abaxus/abaxus-api/internal/pgdb"
 	"github.com/abaxus/abaxus-api/internal/pgq"
+	"github.com/abaxus/abaxus-api/internal/queue"
 	"github.com/rs/zerolog"
 )
 
 func main() {
-	// Config.
-	cfg, err := config.LoadConfig()
+	// ── Flags ─────────────────────────────────────────────────────────────────
+	configFile := flag.String("config", "", "Path to YAML configuration file (optional; env vars override)")
+	configText := flag.String("config-text", "", "Inline YAML configuration string (optional; env vars override)")
+	flag.Parse()
+
+	// ── Config ────────────────────────────────────────────────────────────────
+	cfg, err := config.Load(*configFile, *configText)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "FATAL: %s\n", err)
 		os.Exit(1)
 	}
 
-	// Logger.
-	level, _ := zerolog.ParseLevel(cfg.LogLevel)
+	// ── Logger ────────────────────────────────────────────────────────────────
+	level, _ := zerolog.ParseLevel(cfg.Server.LogLevel)
 	logger := zerolog.New(os.Stdout).With().Timestamp().Logger().Level(level)
 
-	// Metrics.
+	// ── Metrics ───────────────────────────────────────────────────────────────
 	metrics := observability.NewMetrics()
 
-	// Database.
+	// ── Database ──────────────────────────────────────────────────────────────
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pool, err := pgdb.New(ctx, cfg.DatabaseURL, pgdb.DefaultPoolOptions())
+	pool, err := pgdb.New(ctx, cfg.Database.URL, pgdb.DefaultPoolOptions())
 	if err != nil {
 		logger.Fatal().Err(err).Msg("database connection failed")
 	}
 	defer pool.Close()
 
-	// Migrations.
+	// ── Migrations ────────────────────────────────────────────────────────────
 	if err := migrations.Run(ctx, pool); err != nil {
 		logger.Fatal().Err(err).Msg("migration failed")
 	}
 	logger.Info().Msg("database migrations applied")
 
-	// Audit writer.
+	// ── Audit writer ──────────────────────────────────────────────────────────
 	auditWriter := audit.New(pool, logger)
 
-	// App container.
-	app := &container.App{
-		Cfg:         cfg,
-		DB:          pool,
-		Log:         logger,
-		Metrics:     metrics,
-		Audit:       auditWriter,
-		PaymentsSvc: payments.NewService(pool, cfg.EncryptionKey),
+	// ── Event store ───────────────────────────────────────────────────────────
+	var evtStore eventstore.EventStore
+	switch cfg.Events.Store.Backend {
+	case "timescaledb":
+		evtStore = eventstore.NewTimescale(pool)
+		logger.Info().Msg("using timescaledb event store")
+	case "clickhouse":
+		// ClickHouse requires a companion Postgres store for idempotency/aggregates.
+		// The clickhouse-go/v2 driver must be registered via a blank import in a
+		// separate plugin file:  _ "github.com/ClickHouse/clickhouse-go/v2/driver"
+		chDB, chErr := sql.Open("clickhouse", cfg.Events.Store.Clickhouse.DSN)
+		if chErr != nil {
+			logger.Fatal().Err(chErr).Msg("clickhouse open failed")
+		}
+		if chErr = chDB.PingContext(ctx); chErr != nil {
+			logger.Fatal().Err(chErr).Msg("clickhouse ping failed")
+		}
+		var metaStore eventstore.EventStore
+		switch cfg.Events.Store.Clickhouse.MetaBackend {
+		case "timescaledb":
+			metaStore = eventstore.NewTimescale(pool)
+		default:
+			metaStore = eventstore.NewPostgres(pool)
+		}
+		evtStore = eventstore.NewClickhouse(chDB, metaStore)
+		logger.Info().Str("dsn_host", sanitizeDSN(cfg.Events.Store.Clickhouse.DSN)).
+			Msg("using clickhouse event store")
+	default:
+		evtStore = eventstore.NewPostgres(pool)
+		logger.Info().Msg("using postgres event store")
 	}
 
-	// Background workers.
+	// ── Internal event queue ──────────────────────────────────────────────────
+	var eventQueue queue.Queue
+	switch cfg.Events.Queue.Backend {
+	case "kafka":
+		q := cfg.Events.Queue.Kafka
+		eventQueue = queue.NewKafka(q.Brokers, q.Topic, q.ConsumerGroup)
+		logger.Info().
+			Str("brokers", q.Brokers).
+			Str("topic", q.Topic).
+			Msg("using kafka event queue")
+	default:
+		eventQueue = queue.NewPostgres(pool)
+		logger.Info().Msg("using postgres event queue")
+	}
+	defer eventQueue.Close()
+
+	// ── External ingest subscriber ────────────────────────────────────────────
+	var ingestSubscriber queue.Subscriber
+	switch cfg.Events.IngestSubscriber.Backend {
+	case "kafka":
+		sub := cfg.Events.IngestSubscriber.Kafka
+		ingestSubscriber = queue.NewKafkaSubscriber(sub.Brokers, sub.Topic, sub.ConsumerGroup)
+		logger.Info().
+			Str("topic", sub.Topic).
+			Str("consumer_group", sub.ConsumerGroup).
+			Msg("kafka ingest subscriber enabled")
+	default:
+		ingestSubscriber = queue.NewNoopSubscriber()
+	}
+	defer ingestSubscriber.Close()
+
+	// ── App container ─────────────────────────────────────────────────────────
+	app := &container.App{
+		Cfg:              cfg,
+		DB:               pool,
+		Log:              logger,
+		Metrics:          metrics,
+		Audit:            auditWriter,
+		PaymentsSvc:      payments.NewService(pool, cfg.Security.EncryptionKey),
+		Queue:            eventQueue,
+		IngestSubscriber: ingestSubscriber,
+		EventStore:       evtStore,
+	}
+
+	// ── Background workers ────────────────────────────────────────────────────
 	var wg sync.WaitGroup
 	worker := pgq.New(app)
 	invoiceWorker := invoices.NewWorker(app)
@@ -101,10 +176,17 @@ func main() {
 		amendmentWorker.Start(ctx)
 	}()
 
-	// HTTP server.
+	ingestWorker := pgq.NewIngestSubscriberWorker(app)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ingestWorker.Start(ctx)
+	}()
+
+	// ── HTTP server ───────────────────────────────────────────────────────────
 	router := buildRouter(app)
 
-	// Graceful shutdown.
+	// ── Graceful shutdown ─────────────────────────────────────────────────────
 	go func() {
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -116,11 +198,23 @@ func main() {
 		}
 	}()
 
-	logger.Info().Str("port", cfg.Port).Msg("billing platform started")
-	if err := router.Listen(":" + cfg.Port); err != nil {
+	logger.Info().Str("port", cfg.Server.Port).Msg("billing platform started")
+	if err := router.Listen(":" + cfg.Server.Port); err != nil {
 		logger.Fatal().Err(err).Msg("HTTP server failed")
 	}
 
 	wg.Wait()
 	logger.Info().Msg("billing platform stopped")
+}
+
+// sanitizeDSN strips credentials from a DSN for safe logging.
+// Input: "clickhouse://user:pass@host:9000/db" → "host:9000/db"
+func sanitizeDSN(dsn string) string {
+	// Best-effort: return everything after the last '@', or the full string.
+	for i := len(dsn) - 1; i >= 0; i-- {
+		if dsn[i] == '@' {
+			return dsn[i+1:]
+		}
+	}
+	return dsn
 }
