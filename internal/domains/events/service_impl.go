@@ -9,6 +9,7 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/gofiber/fiber/v2"
 )
@@ -147,6 +148,7 @@ func (s *eventService) Histogram(ctx context.Context, from, to time.Time, granul
 		CustomerID:  customerID,
 		MetricKey:   metricKey,
 		OutcomeType: outcomeType,
+		ProjectID:   middleware.ProjectIDFromContext(ctx),
 	})
 	if err != nil {
 		return domain.HistogramResponse{}, err

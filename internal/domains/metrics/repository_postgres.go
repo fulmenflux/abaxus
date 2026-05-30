@@ -2,10 +2,12 @@ package metrics
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -19,23 +21,36 @@ func NewPostgresRepository(db *pgxpool.Pool) MetricRepository {
 }
 
 func (r *postgresMetricRepository) Insert(ctx context.Context, m domain.Metric) error {
+	projectID := middleware.ProjectIDFromContext(ctx)
+	if projectID == "" {
+		projectID = "proj_default"
+	}
 	_, err := r.db.Exec(ctx,
-		`INSERT INTO metrics (key, display_name, aggregation_type, value_type, filterable_props)
-		 VALUES ($1,$2,$3,$4,$5)`,
-		m.Key, m.DisplayName, m.AggregationType, m.ValueType, m.FilterableProps,
+		`INSERT INTO metrics (key, display_name, aggregation_type, value_type, filterable_props, project_id)
+		 VALUES ($1,$2,$3,$4,$5,$6)`,
+		m.Key, m.DisplayName, m.AggregationType, m.ValueType, m.FilterableProps, projectID,
 	)
 	return err
 }
 
 func (r *postgresMetricRepository) List(ctx context.Context, activeOnly bool) ([]domain.Metric, error) {
+	projectID := middleware.ProjectIDFromContext(ctx)
+	args := []any{}
+	idx := 1
 	query := `SELECT key, display_name, aggregation_type, value_type,
-	           filterable_props, active, created_at FROM metrics`
+	           filterable_props, active, created_at FROM metrics WHERE 1=1`
+	if projectID != "" {
+		query += fmt.Sprintf(` AND project_id = $%d`, idx)
+		args = append(args, projectID)
+		idx++
+	}
 	if activeOnly {
-		query += ` WHERE active = true`
+		query += fmt.Sprintf(` AND active = $%d`, idx)
+		args = append(args, true)
 	}
 	query += ` ORDER BY key`
 
-	rows, err := r.db.Query(ctx, query)
+	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -56,18 +71,35 @@ func (r *postgresMetricRepository) List(ctx context.Context, activeOnly bool) ([
 }
 
 func (r *postgresMetricRepository) UpdateDisplayName(ctx context.Context, key, displayName string) error {
-	_, err := r.db.Exec(ctx, `UPDATE metrics SET display_name = $1 WHERE key = $2`, displayName, key)
+	q := `UPDATE metrics SET display_name = $1 WHERE key = $2`
+	args := []any{displayName, key}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $3`
+		args = append(args, pid)
+	}
+	_, err := r.db.Exec(ctx, q, args...)
 	return err
 }
 
 func (r *postgresMetricRepository) UpdateFilterableProps(ctx context.Context, key string, props []string) error {
-	_, err := r.db.Exec(ctx, `UPDATE metrics SET filterable_props = $1 WHERE key = $2`, props, key)
+	q := `UPDATE metrics SET filterable_props = $1 WHERE key = $2`
+	args := []any{props, key}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $3`
+		args = append(args, pid)
+	}
+	_, err := r.db.Exec(ctx, q, args...)
 	return err
 }
 
 func (r *postgresMetricRepository) Deactivate(ctx context.Context, key string) (bool, error) {
-	tag, err := r.db.Exec(ctx,
-		`UPDATE metrics SET active = false WHERE key = $1 AND active = true`, key)
+	q := `UPDATE metrics SET active = false WHERE key = $1 AND active = true`
+	args := []any{key}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $2`
+		args = append(args, pid)
+	}
+	tag, err := r.db.Exec(ctx, q, args...)
 	if err != nil {
 		return false, err
 	}

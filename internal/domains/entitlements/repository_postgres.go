@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -20,12 +21,15 @@ func NewPostgresRepository(db *pgxpool.Pool) EntitlementRepository {
 }
 
 func (r *postgresEntitlementRepository) ListActiveSubscriptions(ctx context.Context, customerID string) ([]ActiveSubscriptionRow, error) {
-	rows, err := r.db.Query(ctx,
-		`SELECT id, plan_id, plan_version
-		 FROM subscriptions
-		 WHERE customer_id = $1 AND status = 'active'
-		 ORDER BY created_at ASC`,
-		customerID)
+	q := `SELECT id, plan_id, plan_version FROM subscriptions WHERE customer_id = $1 AND status = 'active'`
+	args := []any{customerID}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $2`
+		args = append(args, pid)
+	}
+	q += ` ORDER BY created_at ASC`
+
+	rows, err := r.db.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -85,15 +89,15 @@ func (r *postgresEntitlementRepository) SumCurrentUsage(ctx context.Context, cus
 	periodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 	periodEnd := periodStart.AddDate(0, 1, 0)
 
+	q := `SELECT COALESCE(SUM(agg_value),0) FROM usage_aggregates
+		 WHERE customer_id = $1 AND metric_key = $2 AND period_start >= $3 AND period_start < $4`
+	args := []any{customerID, metricKey, periodStart, periodEnd}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $5`
+		args = append(args, pid)
+	}
+
 	var val float64
-	err := r.db.QueryRow(ctx,
-		`SELECT COALESCE(SUM(agg_value),0)
-		 FROM usage_aggregates
-		 WHERE customer_id  = $1
-		   AND metric_key   = $2
-		   AND period_start >= $3
-		   AND period_start <  $4`,
-		customerID, metricKey, periodStart, periodEnd,
-	).Scan(&val)
+	err := r.db.QueryRow(ctx, q, args...).Scan(&val)
 	return val, err
 }

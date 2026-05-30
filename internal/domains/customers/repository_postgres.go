@@ -9,6 +9,7 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -27,11 +28,12 @@ func (r *postgresCustomerRepository) Get(ctx context.Context, id string) (*domai
 }
 
 func (r *postgresCustomerRepository) loadDetail(ctx context.Context, id string) (*domain.CustomerDetail, error) {
+	projectID := middleware.ProjectIDFromContext(ctx)
 	var metaRaw []byte
 	var hasLogo bool
 	cust := &domain.CustomerDetail{}
 
-	err := r.db.QueryRow(ctx, `
+	q := `
 		SELECT
 			c.id, c.name, c.billing_provider,
 			c.status, COALESCE(c.metadata::text, '{}'), c.currency, c.created_at, c.updated_at,
@@ -39,9 +41,16 @@ func (r *postgresCustomerRepository) loadDetail(ctx context.Context, id string) 
 			COUNT(s.id)
 		FROM customers c
 		LEFT JOIN subscriptions s ON s.customer_id = c.id AND s.status = 'active'
-		WHERE c.id = $1
-		GROUP BY c.id, c.name, c.billing_provider,
-			c.status, c.metadata, c.currency, c.created_at, c.updated_at`, id).Scan(
+		WHERE c.id = $1`
+	args := []any{id}
+	if projectID != "" {
+		q += ` AND c.project_id = $2`
+		args = append(args, projectID)
+	}
+	q += ` GROUP BY c.id, c.name, c.billing_provider,
+		c.status, c.metadata, c.currency, c.created_at, c.updated_at`
+
+	err := r.db.QueryRow(ctx, q, args...).Scan(
 		&cust.ID, &cust.Name, &cust.BillingProvider,
 		&cust.Status, &metaRaw, &cust.Currency, &cust.CreatedAt, &cust.UpdatedAt,
 		&hasLogo, &cust.SubscriptionCount,
@@ -99,9 +108,13 @@ func (r *postgresCustomerRepository) Create(ctx context.Context, input domain.Cu
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
+	projectID := middleware.ProjectIDFromContext(ctx)
+	if projectID == "" {
+		projectID = "proj_default"
+	}
 	_, err = tx.Exec(ctx,
-		`INSERT INTO customers (id, name, billing_provider, metadata) VALUES ($1, $2, $3, $4)`,
-		id, input.Name, input.BillingProvider, metaJSON)
+		`INSERT INTO customers (id, name, billing_provider, metadata, project_id) VALUES ($1, $2, $3, $4, $5)`,
+		id, input.Name, input.BillingProvider, metaJSON, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -131,15 +144,26 @@ func (r *postgresCustomerRepository) Create(ctx context.Context, input domain.Cu
 }
 
 func (r *postgresCustomerRepository) List(ctx context.Context, f CustomerListFilter) (domain.CustomerListResponse, error) {
+	projectID := middleware.ProjectIDFromContext(ctx)
+
 	var totalCount, activeCount int64
-	_ = r.db.QueryRow(ctx,
-		`SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active') FROM customers`,
-	).Scan(&totalCount, &activeCount)
+	countQ := `SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'active') FROM customers`
+	countArgs := []any{}
+	if projectID != "" {
+		countQ += ` WHERE project_id = $1`
+		countArgs = append(countArgs, projectID)
+	}
+	_ = r.db.QueryRow(ctx, countQ, countArgs...).Scan(&totalCount, &activeCount)
 
 	whereArgs := []any{}
 	whereClauses := []string{}
 	argIdx := 1
 
+	if projectID != "" {
+		whereClauses = append(whereClauses, fmt.Sprintf("c.project_id = $%d", argIdx))
+		whereArgs = append(whereArgs, projectID)
+		argIdx++
+	}
 	if f.After != "" {
 		whereClauses = append(whereClauses, fmt.Sprintf("c.id > $%d", argIdx))
 		whereArgs = append(whereArgs, f.After)
@@ -257,8 +281,14 @@ func (r *postgresCustomerRepository) Update(ctx context.Context, id string, patc
 	}
 
 	args = append(args, id)
-	query := fmt.Sprintf(`UPDATE customers SET %s WHERE id = $%d`,
-		strings.Join(setClauses, ", "), argIdx)
+	q := fmt.Sprintf(`UPDATE customers SET %s WHERE id = $%d`, strings.Join(setClauses, ", "), argIdx)
+	argIdx++
+	projectID := middleware.ProjectIDFromContext(ctx)
+	if projectID != "" {
+		q += fmt.Sprintf(` AND project_id = $%d`, argIdx)
+		args = append(args, projectID)
+	}
+	query := q
 	if _, err := r.db.Exec(ctx, query, args...); err != nil {
 		return nil, err
 	}
@@ -266,7 +296,13 @@ func (r *postgresCustomerRepository) Update(ctx context.Context, id string, patc
 }
 
 func (r *postgresCustomerRepository) Delete(ctx context.Context, id string) (bool, error) {
-	tag, err := r.db.Exec(ctx, `DELETE FROM customers WHERE id = $1`, id)
+	q := `DELETE FROM customers WHERE id = $1`
+	args := []any{id}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $2`
+		args = append(args, pid)
+	}
+	tag, err := r.db.Exec(ctx, q, args...)
 	if err != nil {
 		return false, err
 	}
@@ -319,8 +355,15 @@ func (r *postgresCustomerRepository) UpsertPaymentMethod(ctx context.Context, cu
 }
 
 func (r *postgresCustomerRepository) ExistsCustomer(ctx context.Context, id string) (bool, error) {
+	q := `SELECT EXISTS(SELECT 1 FROM customers WHERE id = $1`
+	args := []any{id}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $2`
+		args = append(args, pid)
+	}
+	q += `)`
 	var exists bool
-	err := r.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM customers WHERE id = $1)`, id).Scan(&exists)
+	err := r.db.QueryRow(ctx, q, args...).Scan(&exists)
 	return exists, err
 }
 

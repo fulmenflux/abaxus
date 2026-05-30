@@ -8,6 +8,7 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -40,6 +41,11 @@ func (r *postgresInvoiceRepository) List(ctx context.Context, f InvoiceListFilte
 	args := []any{}
 	argIdx := 1
 
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		query += fmt.Sprintf(` AND project_id = $%d`, argIdx)
+		args = append(args, pid)
+		argIdx++
+	}
 	if f.CustomerID != "" {
 		query += fmt.Sprintf(` AND customer_id = $%d`, argIdx)
 		args = append(args, f.CustomerID)
@@ -82,13 +88,17 @@ func (r *postgresInvoiceRepository) Insert(ctx context.Context, inp InvoiceInser
 	invID := "inv_" + idgen.NewULID()
 	now := time.Now().UTC()
 
+	projectID := middleware.ProjectIDFromContext(ctx)
+	if projectID == "" {
+		projectID = "proj_default"
+	}
 	_, err := r.db.Exec(ctx,
 		`INSERT INTO invoices
-		   (id, customer_id, period_start, period_end, currency, total_amount, status, source, billings, created_at, idempotency_key)
-		 VALUES ($1,$2,$3,$4,$5,$6,'issued',$7,$8,$9,$10)
+		   (id, customer_id, period_start, period_end, currency, total_amount, status, source, billings, created_at, idempotency_key, project_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,'issued',$7,$8,$9,$10,$11)
 		 ON CONFLICT (idempotency_key) DO NOTHING`,
 		invID, inp.CustomerID, inp.PeriodStart, inp.PeriodEnd,
-		inp.Currency, inp.Total, inp.Source, billingsJSON, now, inp.IdempotencyKey,
+		inp.Currency, inp.Total, inp.Source, billingsJSON, now, inp.IdempotencyKey, projectID,
 	)
 	if err != nil {
 		return domain.Invoice{}, err

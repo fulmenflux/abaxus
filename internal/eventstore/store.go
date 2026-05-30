@@ -65,6 +65,7 @@ type ListFilter struct {
 	SubscriptionID string
 	MetricKey      string
 	OutcomeType    string // filters properties->>'outcome_type'
+	ProjectID      string
 	Cursor         string
 	TimestampFrom  *time.Time
 	TimestampTo    *time.Time
@@ -79,4 +80,5 @@ type HistogramFilter struct {
 	CustomerID  string
 	MetricKey   string
 	OutcomeType string // filters properties->>'outcome_type'
+	ProjectID   string
 }

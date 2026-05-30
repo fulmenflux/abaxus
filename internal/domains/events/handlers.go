@@ -9,6 +9,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/apperr"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/gofiber/fiber/v2"
 	"github.com/rs/zerolog"
@@ -139,6 +140,7 @@ func (h *Handler) List(c *fiber.Ctx) error {
 		SubscriptionID: c.Query("subscription_id"),
 		MetricKey:      c.Query("metric_key"),
 		OutcomeType:    c.Query("outcome_type"),
+		ProjectID:      middleware.ProjectIDFromContext(c.UserContext()),
 		Cursor:         c.Query("cursor"),
 		Limit:          limit,
 	}

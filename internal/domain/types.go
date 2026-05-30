@@ -34,6 +34,32 @@ type CursorPage[T any] struct {
 	NextCursor string `json:"next_cursor,omitempty"`
 }
 
+// ── Projects ──────────────────────────────────────────────────────────────────
+
+// Project is a logical namespace that isolates all billing resources
+// (customers, metrics, subscriptions, events, invoices, price plans).
+// Every API key is bound to exactly one project; the master key bypasses
+// project filtering and has visibility across all projects.
+type Project struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	Status      string    `json:"status"` // active | archived
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type ProjectInput struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+type ProjectPatch struct {
+	Name        *string `json:"name,omitempty"`
+	Description *string `json:"description,omitempty"`
+	Status      *string `json:"status,omitempty"`
+}
+
 // ── API keys ─────────────────────────────────────────────────────────────────
 
 type APIKey struct {
@@ -42,6 +68,7 @@ type APIKey struct {
 	Prefix    string    `json:"prefix"`
 	KeyHash   string    `json:"-"`
 	KeyType   string    `json:"key_type"` // "publishable" | "secret"
+	ProjectID string    `json:"project_id"`
 	CreatedAt time.Time `json:"created_at"`
 	Active    bool      `json:"active"`
 }

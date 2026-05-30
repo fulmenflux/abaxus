@@ -132,6 +132,11 @@ func (s *TimescaleStore) ListEvents(ctx context.Context, f ListFilter) ([]domain
 		args = append(args, f.OutcomeType)
 		idx++
 	}
+	if f.ProjectID != "" {
+		query += fmt.Sprintf(` AND project_id = $%d`, idx)
+		args = append(args, f.ProjectID)
+		idx++
+	}
 	if f.TimestampFrom != nil {
 		query += fmt.Sprintf(` AND timestamp >= $%d`, idx)
 		args = append(args, *f.TimestampFrom)
@@ -192,6 +197,10 @@ func (s *TimescaleStore) Histogram(ctx context.Context, f HistogramFilter) ([]do
 	if f.OutcomeType != "" {
 		q += fmt.Sprintf(` AND properties->>'outcome_type' = $%d`, len(args)+1)
 		args = append(args, f.OutcomeType)
+	}
+	if f.ProjectID != "" {
+		q += fmt.Sprintf(` AND project_id = $%d`, len(args)+1)
+		args = append(args, f.ProjectID)
 	}
 	q += ` GROUP BY bucket ORDER BY bucket ASC`
 

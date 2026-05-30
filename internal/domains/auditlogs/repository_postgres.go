@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -31,6 +32,11 @@ func (r *postgresAuditLogRepository) List(ctx context.Context, f AuditLogFilter)
 	args := []any{}
 	idx := 1
 
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		whereClauses = append(whereClauses, fmt.Sprintf("project_id = $%d", idx))
+		args = append(args, pid)
+		idx++
+	}
 	if f.EventType != "" {
 		whereClauses = append(whereClauses, fmt.Sprintf("event_type = $%d", idx))
 		args = append(args, f.EventType)

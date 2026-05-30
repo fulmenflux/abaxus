@@ -3,11 +3,13 @@ package priceplans
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -21,6 +23,11 @@ func NewPostgresRepository(db *pgxpool.Pool) PricePlanRepository {
 }
 
 func (r *postgresPricePlanRepository) Insert(ctx context.Context, plan domain.PricePlan, rawBody []byte) error {
+	projectID := middleware.ProjectIDFromContext(ctx)
+	if projectID == "" {
+		projectID = "proj_default"
+	}
+
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -28,10 +35,10 @@ func (r *postgresPricePlanRepository) Insert(ctx context.Context, plan domain.Pr
 	defer tx.Rollback(ctx) //nolint:errcheck
 
 	_, err = tx.Exec(ctx,
-		`INSERT INTO price_plans (id, version, name, currency, definition, effective_from, changelog)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		`INSERT INTO price_plans (id, version, name, currency, definition, effective_from, changelog, project_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 		plan.ID, plan.Version, plan.Name, plan.Currency, rawBody,
-		nullableTime(plan.EffectiveFrom), nullableText(plan.Changelog),
+		nullableTime(plan.EffectiveFrom), nullableText(plan.Changelog), projectID,
 	)
 	if err != nil {
 		return err
@@ -41,11 +48,11 @@ func (r *postgresPricePlanRepository) Insert(ctx context.Context, plan domain.Pr
 		entID := "ent_" + idgen.NewULID()
 		_, err = tx.Exec(ctx,
 			`INSERT INTO entitlement_definitions
-			    (id, plan_id, plan_version, feature_key, display_name, type, value, metric_key)
-			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+			    (id, plan_id, plan_version, feature_key, display_name, type, value, metric_key, project_id)
+			 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 			entID, plan.ID, plan.Version,
 			e.FeatureKey, e.DisplayName, e.Type, e.Value,
-			nullableString(e.MetricKey),
+			nullableString(e.MetricKey), projectID,
 		)
 		if err != nil {
 			return err
@@ -56,10 +63,16 @@ func (r *postgresPricePlanRepository) Insert(ctx context.Context, plan domain.Pr
 }
 
 func (r *postgresPricePlanRepository) ListLatest(ctx context.Context) ([]domain.PricePlan, error) {
-	rows, err := r.db.Query(ctx,
-		`SELECT DISTINCT ON (id) id, version, name, currency, definition,
-		        effective_from, changelog, deprecated_at, created_at
-		 FROM price_plans ORDER BY id, created_at DESC`)
+	q := `SELECT DISTINCT ON (id) id, version, name, currency, definition,
+	        effective_from, changelog, deprecated_at, created_at
+	 FROM price_plans`
+	var args []any
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += fmt.Sprintf(` WHERE project_id = $1`)
+		args = append(args, pid)
+	}
+	q += ` ORDER BY id, created_at DESC`
+	rows, err := r.db.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -68,10 +81,16 @@ func (r *postgresPricePlanRepository) ListLatest(ctx context.Context) ([]domain.
 }
 
 func (r *postgresPricePlanRepository) ListVersions(ctx context.Context, planID string) ([]domain.PricePlan, error) {
-	rows, err := r.db.Query(ctx,
-		`SELECT id, version, name, currency, definition,
-		        effective_from, changelog, deprecated_at, created_at
-		 FROM price_plans WHERE id = $1 ORDER BY created_at DESC`, planID)
+	q := `SELECT id, version, name, currency, definition,
+	        effective_from, changelog, deprecated_at, created_at
+	 FROM price_plans WHERE id = $1`
+	args := []any{planID}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $2`
+		args = append(args, pid)
+	}
+	q += ` ORDER BY created_at DESC`
+	rows, err := r.db.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -8,7 +8,24 @@ import (
 )
 
 const migrationSQL = `
--- Idempotency: deduplicate events within a time window
+-- ── Projects (logical namespace for all billing resources) ───────────────────
+-- Every API key, customer, metric, subscription, invoice, price plan, and
+-- event row belongs to exactly one project. The master key bypasses project
+-- filtering and has superadmin visibility across all projects.
+CREATE TABLE IF NOT EXISTS projects (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'active',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+-- Seed the default project so existing rows (migrated via DEFAULT) remain valid.
+INSERT INTO projects (id, name, description, status)
+VALUES ('proj_default', 'Default', 'Auto-created default project', 'active')
+ON CONFLICT (id) DO NOTHING;
+
+-- ── Idempotency: deduplicate events within a time window
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     key_hash    TEXT PRIMARY KEY,
     event_id    TEXT NOT NULL,
@@ -228,6 +245,35 @@ CREATE TABLE IF NOT EXISTS entitlement_definitions (
 );
 CREATE INDEX IF NOT EXISTS idx_entitlements_plan    ON entitlement_definitions (plan_id, plan_version);
 CREATE INDEX IF NOT EXISTS idx_entitlements_feature ON entitlement_definitions (feature_key);
+
+-- ── Project namespacing: add project_id to all core tables ──────────────────
+-- All columns default to 'proj_default' so existing rows stay valid.
+-- Indexes added after the column to allow the migration to run idempotently
+-- (the index creation is a no-op if it already exists).
+ALTER TABLE api_keys             ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+ALTER TABLE customers            ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+ALTER TABLE metrics              ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+ALTER TABLE price_plans          ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+ALTER TABLE subscriptions        ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+ALTER TABLE calculations         ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+ALTER TABLE invoices             ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+ALTER TABLE invoice_events       ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
+ALTER TABLE entitlement_definitions ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+ALTER TABLE usage_aggregates     ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
+ALTER TABLE events               ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
+ALTER TABLE audit_logs           ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
+ALTER TABLE settings             ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+
+-- Composite indexes for efficient per-project queries on high-volume tables.
+CREATE INDEX IF NOT EXISTS idx_events_project          ON events (project_id, customer_id, metric_key, timestamp);
+CREATE INDEX IF NOT EXISTS idx_usage_agg_project       ON usage_aggregates (project_id, customer_id, metric_key, period_start);
+CREATE INDEX IF NOT EXISTS idx_customers_project       ON customers (project_id, status);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_project   ON subscriptions (project_id, customer_id);
+CREATE INDEX IF NOT EXISTS idx_invoices_project        ON invoices (project_id, customer_id);
+CREATE INDEX IF NOT EXISTS idx_metrics_project         ON metrics (project_id);
+CREATE INDEX IF NOT EXISTS idx_price_plans_project     ON price_plans (project_id, id);
+CREATE INDEX IF NOT EXISTS idx_api_keys_project        ON api_keys (project_id);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_project      ON audit_logs (project_id, created_at);
 
 -- Plan version metadata: scheduling, changelog, and deprecation.
 -- All columns are additive; existing rows simply have NULLs.

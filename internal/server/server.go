@@ -14,6 +14,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domains/health"
 	"github.com/abaxus/abaxus-api/internal/domains/invoices"
 	domainmetrics "github.com/abaxus/abaxus-api/internal/domains/metrics"
+	"github.com/abaxus/abaxus-api/internal/domains/projects"
 	"github.com/abaxus/abaxus-api/internal/domains/settings"
 	"github.com/abaxus/abaxus-api/internal/domains/priceplans"
 	"github.com/abaxus/abaxus-api/internal/domains/pricing"
@@ -41,7 +42,7 @@ func Build(app *container.App) *fiber.App {
 
 	fiberApp.Use(cors.New(cors.Config{
 		AllowOrigins: app.Cfg.Server.CORSOrigins,
-		AllowHeaders: "Origin, Content-Type, Authorization, X-Request-ID",
+		AllowHeaders: "Origin, Content-Type, Authorization, X-Request-ID, X-Project-ID",
 		AllowMethods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
 	}))
 	fiberApp.Use(mw.Recovery)
@@ -61,6 +62,7 @@ func Build(app *container.App) *fiber.App {
 	settingsH := settings.New(app)
 	auditLogsH := auditlogs.New(app)
 	entitlementsH := entitlements.New(app)
+	projectsH := projects.New(app)
 
 	fiberApp.Get("/health", healthH.Live)
 	fiberApp.Get("/health/ready", healthH.Ready)
@@ -134,6 +136,12 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/entitlements/check", entitlementsH.Check)
 	sec.Get("/price-plans/:id/versions/:version/entitlements", pricePlansH.GetEntitlements)
 	sec.Post("/price-plans/:id/deprecate", pricePlansH.Deprecate)
+
+	sec.Post("/projects", projectsH.Create)
+	sec.Get("/projects", projectsH.List)
+	sec.Get("/projects/:id", projectsH.Get)
+	sec.Patch("/projects/:id", projectsH.Patch)
+	sec.Delete("/projects/:id", projectsH.Archive)
 
 	return fiberApp
 }

@@ -113,6 +113,10 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 		query += ` AND JSONExtractString(properties, 'outcome_type') = ?`
 		args = append(args, f.OutcomeType)
 	}
+	if f.ProjectID != "" {
+		query += ` AND project_id = ?`
+		args = append(args, f.ProjectID)
+	}
 	if f.TimestampFrom != nil {
 		query += ` AND timestamp >= ?`
 		args = append(args, *f.TimestampFrom)
@@ -169,6 +173,10 @@ func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]d
 	if f.OutcomeType != "" {
 		q += ` AND JSONExtractString(properties, 'outcome_type') = ?`
 		args = append(args, f.OutcomeType)
+	}
+	if f.ProjectID != "" {
+		q += ` AND project_id = ?`
+		args = append(args, f.ProjectID)
 	}
 	q += ` GROUP BY bucket ORDER BY bucket ASC`
 

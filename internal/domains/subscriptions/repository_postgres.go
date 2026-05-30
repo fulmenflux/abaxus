@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -24,29 +25,45 @@ func NewPostgresRepository(db *pgxpool.Pool) SubscriptionRepository {
 const subSelectCols = `id, customer_id, plan_id, plan_version, start_date, end_date, overrides, billing_anchor, status, created_at`
 
 func (r *postgresSubscriptionRepository) Insert(ctx context.Context, sub domain.Subscription) error {
+	projectID := middleware.ProjectIDFromContext(ctx)
+	if projectID == "" {
+		projectID = "proj_default"
+	}
 	_, err := r.db.Exec(ctx,
-		`INSERT INTO subscriptions (id, customer_id, plan_id, plan_version, start_date, end_date, overrides, billing_anchor, status)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		`INSERT INTO subscriptions (id, customer_id, plan_id, plan_version, start_date, end_date, overrides, billing_anchor, status, project_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		sub.ID, sub.CustomerID, sub.PlanID, sub.PlanVersion, sub.StartDate, sub.EndDate,
-		sub.Overrides, sub.BillingAnchor, sub.Status,
+		sub.Overrides, sub.BillingAnchor, sub.Status, projectID,
 	)
 	return err
 }
 
 func (r *postgresSubscriptionRepository) GetByID(ctx context.Context, id string) (domain.Subscription, error) {
+	q := `SELECT ` + subSelectCols + ` FROM subscriptions WHERE id = $1`
+	args := []any{id}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $2`
+		args = append(args, pid)
+	}
 	var s domain.Subscription
-	err := r.db.QueryRow(ctx,
-		`SELECT `+subSelectCols+` FROM subscriptions WHERE id = $1`, id,
-	).Scan(&s.ID, &s.CustomerID, &s.PlanID, &s.PlanVersion,
+	err := r.db.QueryRow(ctx, q, args...).Scan(
+		&s.ID, &s.CustomerID, &s.PlanID, &s.PlanVersion,
 		&s.StartDate, &s.EndDate, &s.Overrides, &s.BillingAnchor, &s.Status, &s.CreatedAt)
 	return s, err
 }
 
 func (r *postgresSubscriptionRepository) List(ctx context.Context, customerID string) ([]domain.Subscription, error) {
-	query := `SELECT ` + subSelectCols + ` FROM subscriptions`
+	projectID := middleware.ProjectIDFromContext(ctx)
+	query := `SELECT ` + subSelectCols + ` FROM subscriptions WHERE 1=1`
 	var args []any
+	idx := 1
+	if projectID != "" {
+		query += fmt.Sprintf(` AND project_id = $%d`, idx)
+		args = append(args, projectID)
+		idx++
+	}
 	if customerID != "" {
-		query += ` WHERE customer_id = $1`
+		query += fmt.Sprintf(` AND customer_id = $%d`, idx)
 		args = append(args, customerID)
 	}
 	query += ` ORDER BY created_at DESC`

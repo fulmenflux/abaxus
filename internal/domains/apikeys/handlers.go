@@ -12,6 +12,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -51,7 +52,8 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	hash := idgen.HashKey(rawKey)
 	id := idgen.NewULID()
 
-	if err := h.repo.Insert(c.UserContext(), id, input.Name, prefix, hash, input.KeyType); err != nil {
+	projectID := middleware.ProjectIDFromContext(c.UserContext())
+	if err := h.repo.Insert(c.UserContext(), id, input.Name, prefix, hash, input.KeyType, projectID); err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Failed to store key", "")
 	}
@@ -72,7 +74,8 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 
 // List handles GET /v1/api-keys.
 func (h *Handler) List(c *fiber.Ctx) error {
-	keys, err := h.repo.List(c.UserContext())
+	projectID := middleware.ProjectIDFromContext(c.UserContext())
+	keys, err := h.repo.List(c.UserContext(), projectID)
 	if err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
 	}

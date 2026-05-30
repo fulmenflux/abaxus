@@ -68,8 +68,9 @@ func (m *Middleware) Logging(c *fiber.Ctx) error {
 	return err
 }
 
-// Auth validates the Bearer token. The master key bypasses the DB lookup.
-// On success, *domain.APIKey is stored in c.Locals(apiKeyLocalsKey).
+// Auth validates the Bearer token. The master key bypasses the DB lookup and
+// injects no project_id (superadmin — sees all projects). API keys carry a
+// project_id that is injected into the request context for downstream filtering.
 func (m *Middleware) Auth(c *fiber.Ctx) error {
 	token := httputil.ExtractBearerToken(c)
 	if token == "" {
@@ -78,21 +79,30 @@ func (m *Middleware) Auth(c *fiber.Ctx) error {
 	}
 
 	if token == m.masterKey {
+		// Master key: superadmin by default (no filter), but if the caller sends
+		// X-Project-ID the request is scoped to that project. This lets the UI
+		// switch project context without issuing per-project API keys.
 		c.Locals(apiKeyLocalsKey, &domain.APIKey{KeyType: "secret", Name: "master"})
+		if pid := c.Get("X-Project-ID"); pid != "" {
+			c.SetUserContext(WithProjectID(c.UserContext(), pid))
+		}
 		return c.Next()
 	}
 
 	hash := idgen.HashKey(token)
 	var key domain.APIKey
 	err := m.db.QueryRow(c.UserContext(),
-		`SELECT id, name, prefix, key_hash, key_type, active, created_at
+		`SELECT id, name, prefix, key_hash, key_type, active, project_id, created_at
 		 FROM api_keys WHERE key_hash = $1`, hash,
-	).Scan(&key.ID, &key.Name, &key.Prefix, &key.KeyHash, &key.KeyType, &key.Active, &key.CreatedAt)
+	).Scan(&key.ID, &key.Name, &key.Prefix, &key.KeyHash, &key.KeyType, &key.Active, &key.ProjectID, &key.CreatedAt)
 	if err != nil || !key.Active {
 		return apperr.WriteError(c, fiber.StatusUnauthorized, "UNAUTHORIZED", "Invalid API key", "")
 	}
 
 	c.Locals(apiKeyLocalsKey, &key)
+	// Inject project_id into the Go context so all downstream services and
+	// repositories can scope queries without touching handler signatures.
+	c.SetUserContext(WithProjectID(c.UserContext(), key.ProjectID))
 	return c.Next()
 }
 
