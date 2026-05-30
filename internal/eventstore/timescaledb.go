@@ -117,9 +117,19 @@ func (s *TimescaleStore) ListEvents(ctx context.Context, f ListFilter) ([]domain
 		args = append(args, f.CustomerID)
 		idx++
 	}
+	if f.SubscriptionID != "" {
+		query += fmt.Sprintf(` AND subscription_id = $%d`, idx)
+		args = append(args, f.SubscriptionID)
+		idx++
+	}
 	if f.MetricKey != "" {
 		query += fmt.Sprintf(` AND metric_key = $%d`, idx)
 		args = append(args, f.MetricKey)
+		idx++
+	}
+	if f.OutcomeType != "" {
+		query += fmt.Sprintf(` AND properties->>'outcome_type' = $%d`, idx)
+		args = append(args, f.OutcomeType)
 		idx++
 	}
 	if f.TimestampFrom != nil {
@@ -174,6 +184,14 @@ func (s *TimescaleStore) Histogram(ctx context.Context, f HistogramFilter) ([]do
 	if f.CustomerID != "" {
 		q += fmt.Sprintf(` AND customer_id = $%d`, len(args)+1)
 		args = append(args, f.CustomerID)
+	}
+	if f.MetricKey != "" {
+		q += fmt.Sprintf(` AND metric_key = $%d`, len(args)+1)
+		args = append(args, f.MetricKey)
+	}
+	if f.OutcomeType != "" {
+		q += fmt.Sprintf(` AND properties->>'outcome_type' = $%d`, len(args)+1)
+		args = append(args, f.OutcomeType)
 	}
 	q += ` GROUP BY bucket ORDER BY bucket ASC`
 

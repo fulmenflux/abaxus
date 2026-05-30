@@ -21,5 +21,6 @@ type EventService interface {
 	List(ctx context.Context, f ListFilter) (domain.CursorPage[domain.Event], error)
 	// Histogram returns time-bucketed event counts and values for the given window.
 	// granularity must be one of "day", "week", "month" (validated before calling).
-	Histogram(ctx context.Context, from, to time.Time, granularity, customerID string) (domain.HistogramResponse, error)
+	// metricKey and outcomeType are optional; empty string means no filter.
+	Histogram(ctx context.Context, from, to time.Time, granularity, customerID, metricKey, outcomeType string) (domain.HistogramResponse, error)
 }

@@ -117,7 +117,8 @@ func (h *Handler) Histogram(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "to must be ISO8601", "to")
 	}
 
-	resp, err := h.svc.Histogram(c.UserContext(), from, to, granularity, c.Query("customer_id"))
+	resp, err := h.svc.Histogram(c.UserContext(), from, to, granularity,
+		c.Query("customer_id"), c.Query("metric_key"), c.Query("outcome_type"))
 	if err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
 	}
@@ -134,10 +135,12 @@ func (h *Handler) List(c *fiber.Ctx) error {
 	}
 
 	f := ListFilter{
-		CustomerID: c.Query("customer_id"),
-		MetricKey:  c.Query("metric_key"),
-		Cursor:     c.Query("cursor"),
-		Limit:      limit,
+		CustomerID:     c.Query("customer_id"),
+		SubscriptionID: c.Query("subscription_id"),
+		MetricKey:      c.Query("metric_key"),
+		OutcomeType:    c.Query("outcome_type"),
+		Cursor:         c.Query("cursor"),
+		Limit:          limit,
 	}
 	if ts := c.Query("timestamp_from"); ts != "" {
 		if t, err := time.Parse(time.RFC3339, ts); err == nil {

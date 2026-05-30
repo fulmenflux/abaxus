@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_customer_metric ON events (customer_id, metric_key, timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_subscription ON events (subscription_id, metric_key, timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events (timestamp);
+CREATE INDEX IF NOT EXISTS idx_events_properties_gin ON events USING GIN (properties);
 
 -- Billable metric definitions
 CREATE TABLE IF NOT EXISTS metrics (

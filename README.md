@@ -1,6 +1,6 @@
 # Abaxus API
 
-**Self-hosted billing infrastructure for B2B SaaS.** Tracks metered consumption, applies configurable pricing models, and generates invoices — deployed inside your own environment so usage data never crosses a vendor boundary.
+**Self-hosted billing infrastructure for B2B SaaS and AI platforms.** Tracks metered consumption, applies configurable pricing models, and generates invoices — deployed inside your own environment so usage data never crosses a vendor boundary. Supports both resource-counter billing (API calls, compute time, seats) and outcome-based billing for agentic AI workloads (resolved tickets, completed workflows, agent actions).
 
 ---
 
@@ -13,8 +13,10 @@ Usage-based billing works cleanly at low volume. It breaks in predictable ways a
 - Invoices that support cannot explain (no traceable audit trail)
 - Pricing model changes that break historical data (no meter versioning)
 - Multi-region event aggregation left to the team to reconcile manually
+- Agent actions and outcome events with no billing model — SaaS billing platforms have no concept of a structured completion payload
+- AI infrastructure costs at 35–40% of revenue with no recovery mechanism through metered billing
 
-All current SaaS billing platforms (Stripe Billing, Metronome, Orb, Chargebee) share the same structural constraint: usage data must cross a network boundary to reach their API. Abaxus runs inside your infrastructure — the billing engine is co-located with your events.
+All current SaaS billing platforms (Stripe Billing, Metronome, Orb, Chargebee) share the same structural constraint: usage data must cross a network boundary to reach their API. This also means they are limited to counter-type metrics — they cannot receive or interpret outcome events from agentic frameworks. Abaxus runs inside your infrastructure, co-located with your events and your agent runtimes.
 
 ---
 
@@ -234,6 +236,29 @@ POST /v1/events/backfill
 Same shape as batch. Writes directly to the `events` table (bypasses the queue) and invalidates cached `usage_aggregates` for affected customer × metric × month. Use for historical data loads or upstream data corrections.
 
 > **`idempotency_key` is mandatory** on all event paths. The system stores a hash and silently skips duplicates — safe to retry on any network failure.
+
+### Outcome / Completion Events (Agentic AI Workloads)
+
+Outcome-based billing — charging per agent action, resolved ticket, or completed workflow — uses the same event ingestion pipeline with a metric defined around the completion signal rather than a resource counter.
+
+```http
+POST /v1/events
+{
+  "customer_id": "cust_acme",
+  "subscription_id": "sub_xxx",
+  "metric_key": "resolved_tickets",
+  "value": "1",
+  "timestamp": "2026-05-30T14:00:00Z",
+  "idempotency_key": "outcome_acme_ticket_t-98765",
+  "properties": {
+    "outcome_type": "resolved_ticket",
+    "agent_run_id": "run_abc",
+    "model": "claude-sonnet-4-6"
+  }
+}
+```
+
+The metric definition controls aggregation (`sum` for counting completions, `unique_count` for distinct runs). Event source adapters for agentic frameworks (LangChain, AutoGen, CrewAI, OpenAI-compatible APIs, vLLM, Ollama) can emit completion events directly to this endpoint or via the Kafka subscriber. Because the billing engine is co-located with your inference infrastructure, token and completion data never leaves your environment.
 
 ### Kafka ingest subscriber (optional)
 

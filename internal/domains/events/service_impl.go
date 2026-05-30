@@ -139,12 +139,14 @@ func (s *eventService) List(ctx context.Context, f ListFilter) (domain.CursorPag
 	return domain.CursorPage[domain.Event]{Data: evts, HasMore: hasMore, NextCursor: nextCursor}, nil
 }
 
-func (s *eventService) Histogram(ctx context.Context, from, to time.Time, granularity, customerID string) (domain.HistogramResponse, error) {
+func (s *eventService) Histogram(ctx context.Context, from, to time.Time, granularity, customerID, metricKey, outcomeType string) (domain.HistogramResponse, error) {
 	buckets, err := s.repo.Histogram(ctx, HistogramFilter{
 		From:        from,
 		To:          to,
 		Granularity: granularity,
 		CustomerID:  customerID,
+		MetricKey:   metricKey,
+		OutcomeType: outcomeType,
 	})
 	if err != nil {
 		return domain.HistogramResponse{}, err

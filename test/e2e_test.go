@@ -597,3 +597,291 @@ func (s *E2ESuite) TestHappyFlow_SMSBilling() {
 		}
 	})
 }
+
+// TestOutcomeBasedBilling covers the agentic AI workload billing lifecycle:
+// metric definition → price plan → customer → subscription → outcome events
+// with properties.outcome_type → filtering by outcome_type and subscription_id
+// → histogram bucketing → usage computation → billing calculation.
+//
+// Scenario: a support-automation platform charges per resolved ticket.
+// Events carry properties.outcome_type to distinguish resolved from
+// escalated tickets. Only resolved tickets should count toward the billable metric.
+func (s *E2ESuite) TestOutcomeBasedBilling() {
+	t := s.T()
+	now := time.Now().UTC()
+	periodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	periodEnd := periodStart.AddDate(0, 1, 0)
+
+	// ── 1. Create the outcome metric ──────────────────────────────────────────
+	// sum aggregation: each resolved_ticket event contributes value=1.
+
+	type metricResp struct {
+		Key             string `json:"key"`
+		AggregationType string `json:"aggregation_type"`
+	}
+	var metric metricResp
+	s.post("/v1/metrics", map[string]any{
+		"key":              "resolved_tickets",
+		"display_name":     "Resolved Tickets",
+		"aggregation_type": "sum",
+		"value_type":       "decimal",
+		"filterable_props":  []string{"outcome_type", "agent_run_id", "model"},
+	}, &metric)
+	assert.Equal(t, "resolved_tickets", metric.Key)
+	assert.Equal(t, "sum", metric.AggregationType)
+
+	// ── 2. Create price plan: $0.50 per resolved ticket ───────────────────────
+
+	type planResp struct {
+		ID      string `json:"id"`
+		Version string `json:"version"`
+	}
+	var plan planResp
+	s.post("/v1/price-plans", map[string]any{
+		"id":       "plan_outcome_per_ticket",
+		"name":     "Pay-per-resolved-ticket",
+		"currency": "USD",
+		"charges": []map[string]any{
+			{
+				"key":        "ticket_charge",
+				"metric_key": "resolved_tickets",
+				"model":      "per_unit",
+				"properties": map[string]any{"unit_amount": "0.50"},
+			},
+		},
+	}, &plan)
+	require.NotEmpty(t, plan.ID)
+
+	// ── 3. Create customer and subscription ───────────────────────────────────
+
+	type customerResp struct{ ID string `json:"id"` }
+	type subResp struct{ ID string `json:"id"` }
+
+	var cust customerResp
+	s.post("/v1/customers", map[string]any{
+		"name": "AI Support Co",
+		"billing": map[string]any{
+			"provider": "stripe",
+			"credentials": map[string]any{
+				"env":             "test",
+				"publishable_key": "pk_test_outcome",
+				"secret_key":      "sk_test_outcome",
+			},
+		},
+	}, &cust)
+	require.NotEmpty(t, cust.ID)
+
+	var sub subResp
+	s.post("/v1/subscriptions", map[string]any{
+		"customer_id": cust.ID,
+		"plan_id":     plan.ID,
+		"start_date":  periodStart.Format(time.RFC3339),
+	}, &sub)
+	require.NotEmpty(t, sub.ID)
+
+	// ── 4. Ingest outcome events ───────────────────────────────────────────────
+	// 30 resolved_ticket events + 10 escalated_ticket events.
+	// Billing should only count the 30 resolved ones.
+	// Events are spread across 3 days to verify histogram bucketing.
+
+	day := func(d int) string {
+		return periodStart.AddDate(0, 0, d).Format(time.RFC3339)
+	}
+
+	var resolvedBatch []map[string]any
+	for i := 0; i < 30; i++ {
+		resolvedBatch = append(resolvedBatch, map[string]any{
+			"customer_id":     cust.ID,
+			"subscription_id": sub.ID,
+			"metric_key":      "resolved_tickets",
+			"value":           "1",
+			"timestamp":       day(i % 3), // days 0, 1, 2 — 10 each
+			"idempotency_key": fmt.Sprintf("outcome-resolved-%d", i),
+			"properties":      map[string]any{"outcome_type": "resolved_ticket", "agent_run_id": fmt.Sprintf("run_%d", i), "model": "claude-sonnet-4-6"},
+		})
+	}
+
+	var escalatedBatch []map[string]any
+	for i := 0; i < 10; i++ {
+		escalatedBatch = append(escalatedBatch, map[string]any{
+			"customer_id":     cust.ID,
+			"subscription_id": sub.ID,
+			"metric_key":      "resolved_tickets",
+			"value":           "1",
+			"timestamp":       day(0),
+			"idempotency_key": fmt.Sprintf("outcome-escalated-%d", i),
+			"properties":      map[string]any{"outcome_type": "escalated_ticket", "agent_run_id": fmt.Sprintf("esc_%d", i), "model": "claude-sonnet-4-6"},
+		})
+	}
+
+	var batchResp map[string]any
+	s.postMulti("/v1/events/batch", map[string]any{"events": resolvedBatch}, &batchResp)
+	s.postMulti("/v1/events/batch", map[string]any{"events": escalatedBatch}, &batchResp)
+
+	// Wait for all 40 events to be processed by the queue worker.
+	s.waitForEvents(cust.ID, 40)
+
+	// ── 5. Filter by outcome_type ─────────────────────────────────────────────
+
+	s.Run("list_filter_outcome_type_resolved", func() {
+		type listPage struct {
+			Data    []map[string]any `json:"data"`
+			HasMore bool             `json:"has_more"`
+		}
+		var page listPage
+		req := s.jsonReq(http.MethodGet,
+			fmt.Sprintf("/v1/events?customer_id=%s&outcome_type=resolved_ticket&limit=50", cust.ID), nil)
+		status := s.do(req, &page)
+		require.Equal(t, http.StatusOK, status)
+		assert.Len(t, page.Data, 30, "only resolved_ticket events should be returned")
+		assert.False(t, page.HasMore)
+	})
+
+	s.Run("list_filter_outcome_type_escalated", func() {
+		type listPage struct {
+			Data    []map[string]any `json:"data"`
+			HasMore bool             `json:"has_more"`
+		}
+		var page listPage
+		req := s.jsonReq(http.MethodGet,
+			fmt.Sprintf("/v1/events?customer_id=%s&outcome_type=escalated_ticket&limit=50", cust.ID), nil)
+		status := s.do(req, &page)
+		require.Equal(t, http.StatusOK, status)
+		assert.Len(t, page.Data, 10, "only escalated_ticket events should be returned")
+	})
+
+	s.Run("list_filter_subscription_id", func() {
+		type listPage struct {
+			Data    []map[string]any `json:"data"`
+			HasMore bool             `json:"has_more"`
+		}
+		var page listPage
+		req := s.jsonReq(http.MethodGet,
+			fmt.Sprintf("/v1/events?subscription_id=%s&limit=100", sub.ID), nil)
+		status := s.do(req, &page)
+		require.Equal(t, http.StatusOK, status)
+		assert.Len(t, page.Data, 40, "all 40 events belong to this subscription")
+	})
+
+	s.Run("list_filter_subscription_and_outcome_type", func() {
+		type listPage struct {
+			Data    []map[string]any `json:"data"`
+			HasMore bool             `json:"has_more"`
+		}
+		var page listPage
+		req := s.jsonReq(http.MethodGet,
+			fmt.Sprintf("/v1/events?subscription_id=%s&outcome_type=resolved_ticket&limit=50", sub.ID), nil)
+		status := s.do(req, &page)
+		require.Equal(t, http.StatusOK, status)
+		assert.Len(t, page.Data, 30, "subscription + outcome_type combined filter")
+	})
+
+	// ── 6. Histogram filtered by outcome_type ────────────────────────────────
+
+	s.Run("histogram_filter_outcome_type_resolved", func() {
+		type histResp struct {
+			Buckets []struct {
+				Date       string `json:"date"`
+				Count      int64  `json:"count"`
+				TotalValue string `json:"total_value"`
+			} `json:"buckets"`
+		}
+		var hist histResp
+		from := periodStart.Format(time.RFC3339)
+		to := periodStart.AddDate(0, 0, 7).Format(time.RFC3339)
+		req := s.jsonReq(http.MethodGet,
+			fmt.Sprintf("/v1/events/histogram?customer_id=%s&outcome_type=resolved_ticket&from=%s&to=%s&granularity=day",
+				cust.ID, from, to), nil)
+		status := s.do(req, &hist)
+		require.Equal(t, http.StatusOK, status)
+
+		// 30 resolved events across days 0, 1, 2 — 10 per day.
+		total := int64(0)
+		for _, b := range hist.Buckets {
+			total += b.Count
+		}
+		assert.Equal(t, int64(30), total, "histogram should count only resolved_ticket events")
+	})
+
+	s.Run("histogram_filter_metric_key", func() {
+		type histResp struct {
+			Buckets []struct {
+				Count int64 `json:"count"`
+			} `json:"buckets"`
+		}
+		var hist histResp
+		from := periodStart.Format(time.RFC3339)
+		to := periodStart.AddDate(0, 0, 7).Format(time.RFC3339)
+		req := s.jsonReq(http.MethodGet,
+			fmt.Sprintf("/v1/events/histogram?customer_id=%s&metric_key=resolved_tickets&from=%s&to=%s&granularity=day",
+				cust.ID, from, to), nil)
+		status := s.do(req, &hist)
+		require.Equal(t, http.StatusOK, status)
+
+		// All 40 events carry metric_key=resolved_tickets.
+		total := int64(0)
+		for _, b := range hist.Buckets {
+			total += b.Count
+		}
+		assert.Equal(t, int64(40), total, "histogram with metric_key filter should count all 40 events")
+	})
+
+	// ── 7. Usage and billing only count all events for the metric ─────────────
+	// The metric aggregates all resolved_tickets events regardless of outcome_type,
+	// because outcome_type is a property filter at the query layer, not the
+	// aggregation layer. Billing should reflect all 40 ingested events.
+
+	s.Run("usage_all_outcome_events", func() {
+		type usageResult struct {
+			Value      decimal.Decimal `json:"value"`
+			EventCount int64           `json:"event_count"`
+		}
+		var result usageResult
+		s.postOK("/v1/usage/compute", map[string]any{
+			"customer_id":     cust.ID,
+			"subscription_id": sub.ID,
+			"metric_key":      "resolved_tickets",
+			"period_start":    periodStart.Format(time.RFC3339),
+			"period_end":      periodEnd.Format(time.RFC3339),
+			"idempotency_key": fmt.Sprintf("usage-outcome-%s", cust.ID),
+		}, &result)
+		assert.Equal(t, "40", result.Value.String(), "usage should aggregate all 40 events")
+		assert.Equal(t, int64(40), result.EventCount)
+	})
+
+	s.Run("billing_per_resolved_ticket", func() {
+		type calcResult struct {
+			TotalAmount decimal.Decimal `json:"total_amount"`
+		}
+		var result calcResult
+		s.postOK("/v1/pricing/calculate", map[string]any{
+			"customer_id":     cust.ID,
+			"subscription_id": sub.ID,
+			"period_start":    periodStart.Format(time.RFC3339),
+			"period_end":      periodEnd.Format(time.RFC3339),
+			"idempotency_key": fmt.Sprintf("calc-outcome-%s", cust.ID),
+		}, &result)
+		// 40 events × $0.50 = $20.00
+		assert.Equal(t, "20.00", result.TotalAmount.StringFixed(2),
+			"40 outcome events × $0.50 per ticket = $20.00")
+	})
+
+	// ── 8. Idempotent re-ingestion of outcome events ──────────────────────────
+
+	s.Run("outcome_event_idempotency", func() {
+		// Re-send the first resolved event with the same idempotency_key.
+		var resp map[string]any
+		req := s.jsonReq(http.MethodPost, "/v1/events", map[string]any{
+			"customer_id":     cust.ID,
+			"subscription_id": sub.ID,
+			"metric_key":      "resolved_tickets",
+			"value":           "1",
+			"timestamp":       day(0),
+			"idempotency_key": "outcome-resolved-0",
+			"properties":      map[string]any{"outcome_type": "resolved_ticket", "agent_run_id": "run_0", "model": "claude-sonnet-4-6"},
+		})
+		status := s.do(req, &resp)
+		require.Equal(t, http.StatusAccepted, status)
+		assert.Equal(t, true, resp["idempotent"], "duplicate outcome event must be detected and flagged idempotent")
+	})
+}

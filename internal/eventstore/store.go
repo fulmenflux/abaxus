@@ -61,12 +61,14 @@ type EventStore interface {
 
 // ListFilter holds query parameters for event listing.
 type ListFilter struct {
-	CustomerID    string
-	MetricKey     string
-	Cursor        string
-	TimestampFrom *time.Time
-	TimestampTo   *time.Time
-	Limit         int
+	CustomerID     string
+	SubscriptionID string
+	MetricKey      string
+	OutcomeType    string // filters properties->>'outcome_type'
+	Cursor         string
+	TimestampFrom  *time.Time
+	TimestampTo    *time.Time
+	Limit          int
 }
 
 // HistogramFilter holds query parameters for histogram queries.
@@ -75,4 +77,6 @@ type HistogramFilter struct {
 	To          time.Time
 	Granularity string // pre-validated: "day" | "week" | "month"
 	CustomerID  string
+	MetricKey   string
+	OutcomeType string // filters properties->>'outcome_type'
 }

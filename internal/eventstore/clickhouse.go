@@ -101,9 +101,17 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 		query += ` AND customer_id = ?`
 		args = append(args, f.CustomerID)
 	}
+	if f.SubscriptionID != "" {
+		query += ` AND subscription_id = ?`
+		args = append(args, f.SubscriptionID)
+	}
 	if f.MetricKey != "" {
 		query += ` AND metric_key = ?`
 		args = append(args, f.MetricKey)
+	}
+	if f.OutcomeType != "" {
+		query += ` AND JSONExtractString(properties, 'outcome_type') = ?`
+		args = append(args, f.OutcomeType)
 	}
 	if f.TimestampFrom != nil {
 		query += ` AND timestamp >= ?`
@@ -153,6 +161,14 @@ func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]d
 	if f.CustomerID != "" {
 		q += ` AND customer_id = ?`
 		args = append(args, f.CustomerID)
+	}
+	if f.MetricKey != "" {
+		q += ` AND metric_key = ?`
+		args = append(args, f.MetricKey)
+	}
+	if f.OutcomeType != "" {
+		q += ` AND JSONExtractString(properties, 'outcome_type') = ?`
+		args = append(args, f.OutcomeType)
 	}
 	q += ` GROUP BY bucket ORDER BY bucket ASC`
 
