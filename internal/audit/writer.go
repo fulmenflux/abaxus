@@ -36,12 +36,16 @@ type Entry struct {
 	CreatedAt  time.Time
 }
 
-// Writer batches audit entries and flushes them to the audit_logs table.
+// Writer batches audit entries and flushes them to the audit_logs table,
+// hash-chaining each entry to the previous one (ADR-004). lastHash is only
+// ever touched by the Run goroutine — Writer has exactly one writer, so no
+// lock is needed to keep the chain ordered.
 type Writer struct {
-	pool   *pgxpool.Pool
-	log    zerolog.Logger
-	ch     chan Entry
-	doneCh chan struct{}
+	pool     *pgxpool.Pool
+	log      zerolog.Logger
+	ch       chan Entry
+	doneCh   chan struct{}
+	lastHash string
 }
 
 // New creates a Writer. Call Run in a goroutine and Stop on shutdown.
@@ -91,6 +95,7 @@ func (w *Writer) LogAs(actor, eventType, entityType, entityID string, metadata m
 // After ctx is done it performs one final flush of any remaining entries.
 func (w *Writer) Run(ctx context.Context) {
 	defer close(w.doneCh)
+	w.bootstrapChain(ctx)
 	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
 
@@ -135,9 +140,27 @@ func (w *Writer) Stop() {
 	<-w.doneCh
 }
 
-// writeBatch inserts a slice of entries using pgx CopyFrom for efficiency.
+// bootstrapChain loads the last hash written so far (across restarts), so
+// the chain continues correctly rather than restarting from GenesisHash
+// every time the process restarts. An empty table (or query error, e.g. the
+// table not existing yet on first-ever boot) starts a fresh chain.
+func (w *Writer) bootstrapChain(ctx context.Context) {
+	var h string
+	err := w.pool.QueryRow(ctx, `SELECT hash FROM audit_logs ORDER BY seq DESC LIMIT 1`).Scan(&h)
+	if err != nil {
+		w.lastHash = GenesisHash
+		return
+	}
+	w.lastHash = h
+}
+
+// writeBatch inserts a slice of entries using pgx CopyFrom for efficiency,
+// chaining each entry's hash to the previous one (ADR-004). lastHash only
+// advances after a successful write, so a failed batch can be retried
+// (by the caller re-enqueueing, if it chooses to) without forking the chain.
 func (w *Writer) writeBatch(ctx context.Context, entries []Entry) error {
 	rows := make([][]any, 0, len(entries))
+	prevHash := w.lastHash
 	for _, e := range entries {
 		var metaJSON []byte
 		if e.Metadata != nil {
@@ -147,17 +170,31 @@ func (w *Writer) writeBatch(ctx context.Context, entries []Entry) error {
 				metaJSON = nil
 			}
 		}
+		// TIMESTAMPTZ stores microsecond precision; time.Now() carries
+		// nanoseconds. Truncate before hashing AND before storing, so the
+		// value verify reads back post-round-trip is bit-for-bit what was
+		// hashed — otherwise every entry would fail verification.
+		createdAt := e.CreatedAt.Truncate(time.Microsecond)
+		hash := ComputeChainHash(prevHash, ChainInput{
+			ID: e.ID, EventType: e.EventType, EntityType: e.EntityType, EntityID: e.EntityID,
+			Actor: e.Actor, MetadataJSON: metaJSON, CreatedAt: createdAt,
+		})
 		rows = append(rows, []any{
 			e.ID, e.EventType, e.EntityType, e.EntityID,
-			e.Actor, metaJSON, e.CreatedAt,
+			e.Actor, metaJSON, createdAt, prevHash, hash,
 		})
+		prevHash = hash
 	}
 
 	_, err := w.pool.CopyFrom(
 		ctx,
 		pgx.Identifier{"audit_logs"},
-		[]string{"id", "event_type", "entity_type", "entity_id", "actor", "metadata", "created_at"},
+		[]string{"id", "event_type", "entity_type", "entity_id", "actor", "metadata", "created_at", "prev_hash", "hash"},
 		pgx.CopyFromRows(rows),
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	w.lastHash = prevHash
+	return nil
 }

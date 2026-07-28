@@ -132,6 +132,9 @@ func Build(app *container.App) *fiber.App {
 	sec.Put("/settings/:section/:page", settingsH.Upsert)
 
 	sec.Get("/audit-logs", auditLogsH.List)
+	sec.Get("/audit-logs/export", auditLogsH.Export)
+	sec.Get("/audit-logs/verify", auditLogsH.Verify)
+	sec.Get("/audit-logs/entities/:entity_type/:entity_id", auditLogsH.Trail)
 
 	sec.Get("/entitlements", entitlementsH.Resolve)
 	sec.Get("/entitlements/check", entitlementsH.Check)

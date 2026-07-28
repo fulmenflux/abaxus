@@ -709,9 +709,14 @@ type SettingsUpsertInput struct {
 	Settings     json.RawMessage `json:"settings"`
 }
 
-// ── Audit Logs ────────────────────────────────────────────────────────────────
+// ── Audit Logs (ADR-004: append-only, hash-chained) ──────────────────────────
 
+// AuditLog is one entry in the append-only audit ledger. Seq/PrevHash/Hash
+// form the hash chain (ADR-004): Hash = ComputeChainHash(PrevHash, entry),
+// computed by the audit.Writer at write time and re-derivable by
+// GET /v1/audit-logs/verify without trusting the stored value.
 type AuditLog struct {
+	Seq        int64           `json:"seq"`
 	ID         string          `json:"id"`
 	EventType  string          `json:"event_type"`
 	EntityType string          `json:"entity_type"`
@@ -719,4 +724,18 @@ type AuditLog struct {
 	Actor      string          `json:"actor"`
 	Metadata   json.RawMessage `json:"metadata,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
+	PrevHash   string          `json:"prev_hash"`
+	Hash       string          `json:"hash"`
+}
+
+// AuditVerifyResult is the response of GET /v1/audit-logs/verify: recomputes
+// the hash chain in seq order and reports the first break, if any. Core is
+// tamper-*evidence* only (this check); external anchoring and RBAC-scoped
+// compliance exports are commercial (ADR-004).
+type AuditVerifyResult struct {
+	CheckedCount int64     `json:"checked_count"`
+	Valid        bool      `json:"valid"`
+	BrokenAtSeq  *int64    `json:"broken_at_seq,omitempty"`
+	BrokenAtID   string    `json:"broken_at_id,omitempty"`
+	ComputedAt   time.Time `json:"computed_at"`
 }

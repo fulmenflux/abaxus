@@ -366,6 +366,20 @@ CREATE INDEX IF NOT EXISTS idx_audit_logs_created  ON audit_logs (created_at);
 -- project-namespacing block above, which ran before this table existed.
 ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
 CREATE INDEX IF NOT EXISTS idx_audit_logs_project ON audit_logs (project_id, created_at);
+
+-- ADR-004: hash-chained ledger. seq gives an unambiguous append order
+-- (created_at alone can tie); prev_hash/hash form the chain, computed by
+-- audit.Writer via audit.ComputeChainHash and re-derivable (never trusted
+-- as-is) by GET /v1/audit-logs/verify.
+-- metadata moves JSONB -> TEXT: JSONB silently reformats (key order,
+-- whitespace) on storage, which would make the byte-exact hash computed at
+-- write time unreproducible on read-back. TEXT preserves the original bytes.
+-- No functionality is lost — nothing queries metadata via JSONB operators.
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS seq BIGSERIAL;
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit_logs ALTER COLUMN metadata TYPE TEXT USING metadata::text;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_logs_seq ON audit_logs (seq);
 `
 
 // Run executes all DDL migrations idempotently.

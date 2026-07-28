@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/eventstore"
@@ -23,6 +24,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -144,10 +146,17 @@ func (s *E2ESuite) SetupSuite() {
 			IngestSubscriber: config.SubscriberConfig{Backend: "noop"},
 		},
 	}
+	// Audit writer — must be wired for real (not left nil) so hash-chained
+	// audit entries (ADR-004) actually land; audit.Writer.LogAs no-ops on a
+	// nil receiver, so omitting this silently drops every audit.Log call.
+	auditWriter := audit.New(pool, zerolog.Nop())
+	go auditWriter.Run(s.ctx)
+
 	appContainer := &container.App{
 		Cfg:        cfg,
 		DB:         pool,
 		Metrics:    getMetrics(),
+		Audit:      auditWriter,
 		Queue:      queue.NewPostgres(pool),
 		EventStore: eventstore.NewPostgres(pool),
 	}
