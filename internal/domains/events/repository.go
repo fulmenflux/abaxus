@@ -29,6 +29,15 @@ type EventRepository interface {
 	List(ctx context.Context, f ListFilter) ([]domain.Event, error)
 	// Histogram returns time-bucketed event counts and values.
 	Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error)
+
+	// GetMetricPolicy returns the clock-skew tolerance and late-event policy
+	// configured for metricKey (ADR-002). Returns pgx.ErrNoRows if the metric
+	// isn't registered — callers fall back to config defaults, since metric
+	// pre-registration isn't required at ingest time today.
+	GetMetricPolicy(ctx context.Context, projectID, metricKey string) (clockSkewToleranceSeconds int, lateEventPolicy string, err error)
+	// QuarantineEvent persists evt (with reason) to quarantined_events instead
+	// of the events table — used by the 'quarantine' late-event policy.
+	QuarantineEvent(ctx context.Context, evt domain.Event, reason string) error
 }
 
 // ListFilter is an alias for eventstore.ListFilter. Using the same underlying

@@ -87,6 +87,7 @@ func Build(app *container.App) *fiber.App {
 
 	sec.Get("/usage/summary", usageH.Summary)
 	sec.Post("/usage/compute", usageH.Compute)
+	sec.Post("/usage/verify", usageH.Verify)
 
 	sec.Post("/price-plans", pricePlansH.Create)
 	sec.Get("/price-plans", pricePlansH.List)

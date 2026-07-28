@@ -43,7 +43,36 @@ const (
 	QueuePollInterval  = 500 * time.Millisecond
 	QueueBatchSize     = 100
 	QueueClaimDuration = 5 * time.Minute
+
+	// DefaultClockSkewToleranceSeconds is the max amount an event's `time`
+	// may be ahead of server "now" before ingest rejects it (ADR-002),
+	// applied when a metric hasn't set its own clock_skew_tolerance_seconds.
+	DefaultClockSkewToleranceSeconds = 300
+
+	// Late-event policies (ADR-002): govern events whose `time` falls in a
+	// billing period (calendar month) earlier than the current one.
+	LateEventAcceptIntoOpenPeriod = "accept_into_open_period"
+	LateEventRouteToNextPeriod    = "route_to_next_period"
+	LateEventReject               = "reject"
+	LateEventQuarantine           = "quarantine"
+
+	// DefaultLateEventPolicy applies when a metric hasn't set its own
+	// late_event_policy. Matches today's pre-ADR-002 behaviour (late events
+	// are simply accepted into their own, now-reopened period) so this
+	// migration does not change default behaviour for existing metrics.
+	DefaultLateEventPolicy = LateEventAcceptIntoOpenPeriod
 )
+
+// IsValidLateEventPolicy reports whether s is one of the four late-event
+// policy values.
+func IsValidLateEventPolicy(s string) bool {
+	switch s {
+	case LateEventAcceptIntoOpenPeriod, LateEventRouteToNextPeriod, LateEventReject, LateEventQuarantine:
+		return true
+	default:
+		return false
+	}
+}
 
 // ── Nested config types ───────────────────────────────────────────────────────
 

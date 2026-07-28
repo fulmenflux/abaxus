@@ -81,6 +81,32 @@ CREATE TABLE IF NOT EXISTS metrics (
     active            BOOLEAN DEFAULT TRUE,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- ADR-002: per-metric clock-skew tolerance and late-event policy.
+-- Defaults match today's pre-ADR-002 behaviour, so existing metrics keep
+-- accepting late events into their own (reopened) period unchanged.
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS clock_skew_tolerance_seconds INT NOT NULL DEFAULT 300;
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS late_event_policy TEXT NOT NULL DEFAULT 'accept_into_open_period';
+
+-- Events quarantined by the 'quarantine' late-event policy (ADR-002): stored
+-- outside the events table (never aggregated) for manual review/replay.
+-- Same envelope shape as events, plus why it was quarantined.
+CREATE TABLE IF NOT EXISTS quarantined_events (
+    seq             TEXT PRIMARY KEY,
+    id              TEXT NOT NULL,
+    source          TEXT NOT NULL,
+    specversion     TEXT NOT NULL DEFAULT '1.0',
+    type            TEXT NOT NULL,
+    subject         TEXT NOT NULL,
+    subscription_id TEXT,
+    value           DECIMAL(20,10) NOT NULL,
+    event_time      TIMESTAMPTZ NOT NULL,
+    received_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    properties      JSONB,
+    project_id      TEXT NOT NULL DEFAULT 'proj_default',
+    reason          TEXT NOT NULL,
+    quarantined_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_quarantined_events_project ON quarantined_events (project_id, quarantined_at);
 
 -- Price plans (immutable versions)
 CREATE TABLE IF NOT EXISTS price_plans (

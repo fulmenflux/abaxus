@@ -5,6 +5,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/aggregation"
 	"github.com/abaxus/abaxus-api/internal/apperr"
 	"github.com/abaxus/abaxus-api/internal/audit"
+	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/gofiber/fiber/v2"
@@ -40,6 +41,19 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	if m.ValueType == "" {
 		m.ValueType = "decimal"
 	}
+	if m.LateEventPolicy == "" {
+		m.LateEventPolicy = config.DefaultLateEventPolicy
+	} else if !config.IsValidLateEventPolicy(m.LateEventPolicy) {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"late_event_policy must be one of: accept_into_open_period, route_to_next_period, reject, quarantine",
+			"late_event_policy")
+	}
+	if m.ClockSkewToleranceSeconds == 0 {
+		m.ClockSkewToleranceSeconds = config.DefaultClockSkewToleranceSeconds
+	} else if m.ClockSkewToleranceSeconds < 0 {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"clock_skew_tolerance_seconds must be >= 0", "clock_skew_tolerance_seconds")
+	}
 	m.Active = true
 
 	if err := h.repo.Insert(c.UserContext(), m); err != nil {
@@ -73,8 +87,10 @@ func (h *Handler) List(c *fiber.Ctx) error {
 func (h *Handler) Update(c *fiber.Ctx) error {
 	key := c.Params("key")
 	var patch struct {
-		DisplayName     *string  `json:"display_name"`
-		FilterableProps []string `json:"filterable_properties"`
+		DisplayName               *string  `json:"display_name"`
+		FilterableProps           []string `json:"filterable_properties"`
+		ClockSkewToleranceSeconds *int     `json:"clock_skew_tolerance_seconds"`
+		LateEventPolicy           *string  `json:"late_event_policy"`
 	}
 	if !apperr.ReadJSON(c, &patch) {
 		return nil
@@ -86,6 +102,20 @@ func (h *Handler) Update(c *fiber.Ctx) error {
 	}
 	if patch.FilterableProps != nil {
 		if err := h.repo.UpdateFilterableProps(c.UserContext(), key, patch.FilterableProps); err != nil {
+			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Update failed", "")
+		}
+	}
+	if patch.LateEventPolicy != nil && !config.IsValidLateEventPolicy(*patch.LateEventPolicy) {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"late_event_policy must be one of: accept_into_open_period, route_to_next_period, reject, quarantine",
+			"late_event_policy")
+	}
+	if patch.ClockSkewToleranceSeconds != nil && *patch.ClockSkewToleranceSeconds < 0 {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"clock_skew_tolerance_seconds must be >= 0", "clock_skew_tolerance_seconds")
+	}
+	if patch.ClockSkewToleranceSeconds != nil || patch.LateEventPolicy != nil {
+		if err := h.repo.UpdatePolicy(c.UserContext(), key, patch.ClockSkewToleranceSeconds, patch.LateEventPolicy); err != nil {
 			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Update failed", "")
 		}
 	}

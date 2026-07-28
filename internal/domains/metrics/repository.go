@@ -16,6 +16,9 @@ type MetricRepository interface {
 	UpdateDisplayName(ctx context.Context, key, displayName string) error
 	// UpdateFilterableProps sets the filterable_props on a metric.
 	UpdateFilterableProps(ctx context.Context, key string, props []string) error
+	// UpdatePolicy sets clock_skew_tolerance_seconds and/or late_event_policy
+	// (ADR-002) on a metric. Nil fields are left unchanged.
+	UpdatePolicy(ctx context.Context, key string, clockSkewToleranceSeconds *int, lateEventPolicy *string) error
 	// Deactivate soft-deletes the metric. Returns false when not found or already inactive.
 	Deactivate(ctx context.Context, key string) (bool, error)
 }

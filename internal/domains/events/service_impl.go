@@ -7,11 +7,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/gofiber/fiber/v2"
+)
+
+// Ingest outcomes, returned by EventService.Ingest as the status string.
+const (
+	StatusAccepted    = "accepted"
+	StatusIdempotent  = "idempotent"
+	StatusQuarantined = "quarantined"
 )
 
 type eventService struct {
@@ -29,7 +37,7 @@ func NewEventService(repo EventRepository, metrics *observability.Metrics) Event
 	return newEventService(repo, metrics)
 }
 
-func (s *eventService) Ingest(ctx context.Context, input domain.EventInput, source string) (string, bool, error) {
+func (s *eventService) Ingest(ctx context.Context, input domain.EventInput, source string) (string, string, error) {
 	projectID := middleware.ProjectIDFromContext(ctx)
 	if projectID == "" {
 		projectID = "proj_default"
@@ -37,32 +45,65 @@ func (s *eventService) Ingest(ctx context.Context, input domain.EventInput, sour
 
 	evt, apiErr := validateInput(input, source, projectID)
 	if apiErr != nil {
-		return "", false, apiErr
+		return "", "", apiErr
+	}
+
+	clockSkewSeconds, lateEventPolicy, err := s.repo.GetMetricPolicy(ctx, projectID, evt.Type)
+	if err != nil {
+		// Metric not registered (or lookup failed) — fall back to config
+		// defaults. Metric pre-registration isn't required at ingest time.
+		clockSkewSeconds = config.DefaultClockSkewToleranceSeconds
+		lateEventPolicy = config.DefaultLateEventPolicy
+	}
+
+	now := time.Now().UTC()
+	if evt.Time.After(now.Add(time.Duration(clockSkewSeconds) * time.Second)) {
+		return "", "", &domain.APIError{Code: "VALIDATION_ERROR",
+			Message: fmt.Sprintf("time is more than %ds ahead of server time (clock-skew tolerance exceeded)", clockSkewSeconds),
+			Field:   "time"}
+	}
+
+	if isLatePeriod(evt.Time, now) {
+		switch lateEventPolicy {
+		case config.LateEventReject:
+			return "", "", &domain.APIError{Code: "VALIDATION_ERROR",
+				Message: "event's billing period has closed and late_event_policy is reject", Field: "time"}
+		case config.LateEventQuarantine:
+			if err := s.repo.QuarantineEvent(ctx, *evt, "late event; late_event_policy=quarantine"); err != nil {
+				return "", "", &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to quarantine event"}
+			}
+			s.metrics.EventsIngested.WithLabelValues(evt.Type, "quarantined").Inc()
+			return evt.ID, StatusQuarantined, nil
+		case config.LateEventRouteToNextPeriod:
+			currentPeriodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+			evt.AggregationPeriodOverride = &currentPeriodStart
+		default: // accept_into_open_period — no-op, aggregates into its own reopened period.
+		}
 	}
 
 	isDup, existingID, err := s.repo.CheckIdempotency(ctx, projectID, evt.Source, evt.ID)
 	if err != nil {
-		return "", false, &domain.APIError{Code: "INTERNAL_ERROR", Message: "Idempotency check failed"}
+		return "", "", &domain.APIError{Code: "INTERNAL_ERROR", Message: "Idempotency check failed"}
 	}
 	if isDup {
 		s.metrics.EventsDeduped.Inc()
-		return existingID, true, nil
+		return existingID, StatusIdempotent, nil
 	}
 
 	payload, _ := json.Marshal(evt)
 	if err := s.repo.EnqueueEvent(ctx, evt.ID, payload); err != nil {
-		return "", false, &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to enqueue event"}
+		return "", "", &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to enqueue event"}
 	}
 
 	_ = s.repo.StoreIdempotencyKey(ctx, projectID, evt.Source, evt.ID, evt.ID)
 	s.metrics.EventsIngested.WithLabelValues(evt.Type, "accepted").Inc()
-	return evt.ID, false, nil
+	return evt.ID, StatusAccepted, nil
 }
 
 func (s *eventService) IngestBatch(ctx context.Context, inputs []domain.EventInput, source string) ([]domain.BatchItemResult, error) {
 	results := make([]domain.BatchItemResult, len(inputs))
 	for i, input := range inputs {
-		eventID, idempotent, err := s.Ingest(ctx, input, source)
+		eventID, ingestStatus, err := s.Ingest(ctx, input, source)
 		if err != nil {
 			status := fiber.StatusInternalServerError
 			apiErr, ok := err.(*domain.APIError)
@@ -74,10 +115,24 @@ func (s *eventService) IngestBatch(ctx context.Context, inputs []domain.EventInp
 			}
 			results[i] = domain.BatchItemResult{Index: i, Status: status, Error: apiErr}
 		} else {
-			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusAccepted, EventID: eventID, Idempotent: idempotent}
+			results[i] = domain.BatchItemResult{
+				Index:       i,
+				Status:      fiber.StatusAccepted,
+				EventID:     eventID,
+				Idempotent:  ingestStatus == StatusIdempotent,
+				Quarantined: ingestStatus == StatusQuarantined,
+			}
 		}
 	}
 	return results, nil
+}
+
+// isLatePeriod reports whether eventTime falls in a calendar month earlier
+// than now's — i.e. the event's billing period has already closed (ADR-002).
+func isLatePeriod(eventTime, now time.Time) bool {
+	eventPeriodStart := time.Date(eventTime.Year(), eventTime.Month(), 1, 0, 0, 0, 0, time.UTC)
+	currentPeriodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	return eventPeriodStart.Before(currentPeriodStart)
 }
 
 func (s *eventService) Backfill(ctx context.Context, inputs []domain.EventInput) ([]domain.BatchItemResult, error) {

@@ -107,6 +107,15 @@ type Event struct {
 	ReceivedAt  time.Time `json:"received_at"`
 	ProjectID   string    `json:"project_id"`
 	Data        EventData `json:"data"`
+
+	// AggregationPeriodOverride is set by the ingest path when the
+	// route_to_next_period late-event policy (ADR-002) reassigns which
+	// billing period this event aggregates into, without rewriting Time
+	// (the CloudEvents attribute — and the audit record of when the event
+	// actually happened — must stay untouched). Needs a real json tag for
+	// the same reason as Seq/ProjectID: it must survive the internal queue
+	// payload round-trip.
+	AggregationPeriodOverride *time.Time `json:"aggregation_period_override,omitempty"`
 }
 
 // EventData is the CloudEvents "data" payload — everything billing-specific
@@ -134,11 +143,12 @@ type BatchEventInput struct {
 }
 
 type BatchItemResult struct {
-	Index      int       `json:"index"`
-	Status     int       `json:"status"`
-	EventID    string    `json:"event_id,omitempty"`
-	Idempotent bool      `json:"idempotent,omitempty"`
-	Error      *APIError `json:"error,omitempty"`
+	Index       int       `json:"index"`
+	Status      int       `json:"status"`
+	EventID     string    `json:"event_id,omitempty"`
+	Idempotent  bool      `json:"idempotent,omitempty"`
+	Quarantined bool      `json:"quarantined,omitempty"`
+	Error       *APIError `json:"error,omitempty"`
 }
 
 type BatchResponse struct {
@@ -155,6 +165,16 @@ type Metric struct {
 	FilterableProps []string `json:"filterable_properties,omitempty"`
 	Active          bool     `json:"active"`
 	CreatedAt       string   `json:"created_at,omitempty"`
+
+	// ClockSkewToleranceSeconds is the max amount (seconds) an event's `time`
+	// may be ahead of server "now" before ingest rejects it (ADR-002).
+	// Zero on read from an unset row is normalised to the config default.
+	ClockSkewToleranceSeconds int `json:"clock_skew_tolerance_seconds,omitempty"`
+	// LateEventPolicy governs events whose `time` falls in a month earlier
+	// than the current one: accept_into_open_period | route_to_next_period |
+	// reject | quarantine (ADR-002). Empty on read is normalised to the
+	// config default.
+	LateEventPolicy string `json:"late_event_policy,omitempty"`
 }
 
 // ── Usage ────────────────────────────────────────────────────────────────────
@@ -195,6 +215,53 @@ type UsageComputeResult struct {
 	Checksum       string          `json:"checksum"`
 	ComputedAt     time.Time       `json:"computed_at"`
 	Meta           UsageMeta       `json:"meta"`
+}
+
+// ── Usage verify / drift (ADR-009) ───────────────────────────────────────────
+//
+// POST /v1/usage/verify recomputes the exact aggregate for every materialised
+// usage_aggregates row in the requested window and diffs it against the
+// stored agg_value/event_count. This is the OSS, point-in-time,
+// single-instance self-check; continuous/cross-platform, dollar-quantified
+// reconciliation with an approved correction workflow is the commercial
+// product (see README ADR-009) — this endpoint intentionally does not grow
+// into that.
+
+type UsageVerifyRequest struct {
+	CustomerID  string `json:"customer_id,omitempty"`
+	MetricKey   string `json:"metric_key,omitempty"`
+	PeriodStart string `json:"period_start"`
+	PeriodEnd   string `json:"period_end"`
+}
+
+type UsageDriftItem struct {
+	CustomerID        string          `json:"customer_id"`
+	MetricKey         string          `json:"metric_key"`
+	PeriodStart       time.Time       `json:"period_start"`
+	PeriodEnd         time.Time       `json:"period_end"`
+	MaterializedValue decimal.Decimal `json:"materialized_value"`
+	RecomputedValue   decimal.Decimal `json:"recomputed_value"`
+	Drift             decimal.Decimal `json:"drift"`
+	MaterializedCount int64           `json:"materialized_event_count"`
+	RecomputedCount   int64           `json:"recomputed_event_count"`
+}
+
+type UsageVerifyResult struct {
+	PeriodStart  time.Time        `json:"period_start"`
+	PeriodEnd    time.Time        `json:"period_end"`
+	CheckedCount int              `json:"checked_count"`
+	DriftedCount int              `json:"drifted_count"`
+	TotalDrift   decimal.Decimal  `json:"total_drift"`
+	Drifted      []UsageDriftItem `json:"drifted"`
+	ComputedAt   time.Time        `json:"computed_at"`
+	Meta         UsageVerifyMeta  `json:"meta"`
+}
+
+type UsageVerifyMeta struct {
+	// Scope is always "point_in_time_single_instance" — see the package
+	// comment above. It's returned explicitly so API consumers can't
+	// mistake this for the continuous, cross-platform commercial check.
+	Scope string `json:"scope"`
 }
 
 // ── Entitlements ──────────────────────────────────────────────────────────────

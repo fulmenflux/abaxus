@@ -26,9 +26,10 @@ func (r *postgresMetricRepository) Insert(ctx context.Context, m domain.Metric) 
 		projectID = "proj_default"
 	}
 	_, err := r.db.Exec(ctx,
-		`INSERT INTO metrics (key, display_name, aggregation_type, value_type, filterable_props, project_id)
-		 VALUES ($1,$2,$3,$4,$5,$6)`,
+		`INSERT INTO metrics (key, display_name, aggregation_type, value_type, filterable_props, project_id, clock_skew_tolerance_seconds, late_event_policy)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 		m.Key, m.DisplayName, m.AggregationType, m.ValueType, m.FilterableProps, projectID,
+		m.ClockSkewToleranceSeconds, m.LateEventPolicy,
 	)
 	return err
 }
@@ -38,7 +39,8 @@ func (r *postgresMetricRepository) List(ctx context.Context, activeOnly bool) ([
 	args := []any{}
 	idx := 1
 	query := `SELECT key, display_name, aggregation_type, value_type,
-	           filterable_props, active, created_at FROM metrics WHERE 1=1`
+	           filterable_props, active, created_at,
+	           clock_skew_tolerance_seconds, late_event_policy FROM metrics WHERE 1=1`
 	if projectID != "" {
 		query += fmt.Sprintf(` AND project_id = $%d`, idx)
 		args = append(args, projectID)
@@ -61,7 +63,8 @@ func (r *postgresMetricRepository) List(ctx context.Context, activeOnly bool) ([
 		var m domain.Metric
 		var createdAt time.Time
 		if err := rows.Scan(&m.Key, &m.DisplayName, &m.AggregationType, &m.ValueType,
-			&m.FilterableProps, &m.Active, &createdAt); err != nil {
+			&m.FilterableProps, &m.Active, &createdAt,
+			&m.ClockSkewToleranceSeconds, &m.LateEventPolicy); err != nil {
 			continue
 		}
 		m.CreatedAt = createdAt.Format(time.RFC3339)
@@ -86,6 +89,34 @@ func (r *postgresMetricRepository) UpdateFilterableProps(ctx context.Context, ke
 	args := []any{props, key}
 	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
 		q += ` AND project_id = $3`
+		args = append(args, pid)
+	}
+	_, err := r.db.Exec(ctx, q, args...)
+	return err
+}
+
+func (r *postgresMetricRepository) UpdatePolicy(ctx context.Context, key string, clockSkewToleranceSeconds *int, lateEventPolicy *string) error {
+	setClauses := []string{}
+	args := []any{}
+	idx := 1
+	if clockSkewToleranceSeconds != nil {
+		setClauses = append(setClauses, fmt.Sprintf("clock_skew_tolerance_seconds = $%d", idx))
+		args = append(args, *clockSkewToleranceSeconds)
+		idx++
+	}
+	if lateEventPolicy != nil {
+		setClauses = append(setClauses, fmt.Sprintf("late_event_policy = $%d", idx))
+		args = append(args, *lateEventPolicy)
+		idx++
+	}
+	if len(setClauses) == 0 {
+		return nil
+	}
+	q := fmt.Sprintf(`UPDATE metrics SET %s WHERE key = $%d`, strings.Join(setClauses, ", "), idx)
+	args = append(args, key)
+	idx++
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += fmt.Sprintf(` AND project_id = $%d`, idx)
 		args = append(args, pid)
 	}
 	_, err := r.db.Exec(ctx, q, args...)

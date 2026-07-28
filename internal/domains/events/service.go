@@ -19,11 +19,13 @@ const (
 
 // EventService defines business operations for the events domain.
 type EventService interface {
-	// Ingest validates, deduplicates, and enqueues a single event.
-	// source is one of the Source* constants above, set by the caller
-	// (handler or subscriber) based on which ingest channel received it.
-	// Returns the event ID and whether the event was a duplicate.
-	Ingest(ctx context.Context, input domain.EventInput, source string) (eventID string, idempotent bool, err error)
+	// Ingest validates, applies clock-skew/late-event policy (ADR-002),
+	// deduplicates, and enqueues a single event. source is one of the
+	// Source* constants above, set by the caller (handler or subscriber)
+	// based on which ingest channel received it.
+	// Returns the event ID and one of the Status* constants (accepted,
+	// idempotent, quarantined).
+	Ingest(ctx context.Context, input domain.EventInput, source string) (eventID string, status string, err error)
 	// IngestBatch ingests multiple events, returning per-item results.
 	IngestBatch(ctx context.Context, inputs []domain.EventInput, source string) ([]domain.BatchItemResult, error)
 	// Backfill inserts events directly into the store, bypassing the queue,

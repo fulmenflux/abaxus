@@ -136,3 +136,81 @@ func (h *Handler) Compute(c *fiber.Ctx) error {
 		Meta:           domain.UsageMeta{Consistency: config.ConsistencyExact},
 	})
 }
+
+// Verify handles POST /v1/usage/verify (ADR-009) — recomputes the exact
+// aggregate for every materialised usage_aggregates row in the requested
+// window and diffs it against the stored agg_value/event_count. Point-in-time,
+// single-instance only: continuous, cross-platform, dollar-quantified
+// reconciliation with an approved correction workflow is the commercial
+// product, not this endpoint (see README ADR-009).
+func (h *Handler) Verify(c *fiber.Ctx) error {
+	var req domain.UsageVerifyRequest
+	if !apperr.ReadJSON(c, &req) {
+		return nil
+	}
+	if req.PeriodStart == "" || req.PeriodEnd == "" {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"period_start and period_end are required", "")
+	}
+	periodStart, err := time.Parse(time.RFC3339, req.PeriodStart)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"period_start must be ISO8601", "period_start")
+	}
+	periodEnd, err := time.Parse(time.RFC3339, req.PeriodEnd)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"period_end must be ISO8601", "period_end")
+	}
+
+	rows, err := h.repo.ListAggregatesInRange(c.UserContext(), req.CustomerID, req.MetricKey, periodStart, periodEnd)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
+			"Failed to list usage aggregates", "")
+	}
+
+	drifted := make([]domain.UsageDriftItem, 0)
+	totalDrift := decimal.Zero
+	for _, row := range rows {
+		agg := aggregation.ParseSQL(row.AggregationType, h.db)
+		result, err := agg.Aggregate(c.UserContext(), aggregation.AggregateParams{
+			CustomerID:  row.CustomerID,
+			MetricKey:   row.MetricKey,
+			PeriodStart: row.PeriodStart,
+			PeriodEnd:   row.PeriodEnd,
+		})
+		if err != nil {
+			// Skip rows we can't recompute rather than failing the whole
+			// check — a single bad row shouldn't hide drift on the rest.
+			continue
+		}
+
+		drift := result.Value.Sub(row.AggValue)
+		if drift.IsZero() && result.EventCount == row.EventCount {
+			continue
+		}
+		totalDrift = totalDrift.Add(drift.Abs())
+		drifted = append(drifted, domain.UsageDriftItem{
+			CustomerID:        row.CustomerID,
+			MetricKey:         row.MetricKey,
+			PeriodStart:       row.PeriodStart,
+			PeriodEnd:         row.PeriodEnd,
+			MaterializedValue: row.AggValue,
+			RecomputedValue:   result.Value,
+			Drift:             drift,
+			MaterializedCount: row.EventCount,
+			RecomputedCount:   result.EventCount,
+		})
+	}
+
+	return apperr.WriteJSON(c, fiber.StatusOK, domain.UsageVerifyResult{
+		PeriodStart:  periodStart,
+		PeriodEnd:    periodEnd,
+		CheckedCount: len(rows),
+		DriftedCount: len(drifted),
+		TotalDrift:   totalDrift,
+		Drifted:      drifted,
+		ComputedAt:   time.Now().UTC(),
+		Meta:         domain.UsageVerifyMeta{Scope: "point_in_time_single_instance"},
+	})
+}

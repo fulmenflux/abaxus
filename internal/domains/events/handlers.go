@@ -25,7 +25,7 @@ type Handler struct {
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	repo := NewRepository(app.EventStore, app.Queue)
+	repo := NewRepository(app.EventStore, app.Queue, app.DB)
 	svc := newEventService(repo, app.Metrics)
 	return &Handler{
 		svc:          svc,
@@ -41,7 +41,7 @@ func (h *Handler) Ingest(c *fiber.Ctx) error {
 	if !apperr.ReadJSON(c, &input) {
 		return nil
 	}
-	eventID, idempotent, err := h.svc.Ingest(c.UserContext(), input, SourceREST)
+	eventID, ingestStatus, err := h.svc.Ingest(c.UserContext(), input, SourceREST)
 	if err != nil {
 		if apiErr, ok := err.(*domain.APIError); ok {
 			status := fiber.StatusInternalServerError
@@ -53,9 +53,12 @@ func (h *Handler) Ingest(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error(), "")
 	}
 	var result map[string]any
-	if idempotent {
+	switch ingestStatus {
+	case StatusIdempotent:
 		result = map[string]any{"event_id": eventID, "idempotent": true}
-	} else {
+	case StatusQuarantined:
+		result = map[string]any{"event_id": eventID, "status": "quarantined"}
+	default:
 		result = map[string]any{"event_id": eventID, "status": "accepted"}
 	}
 	return apperr.WriteJSON(c, fiber.StatusAccepted, result)

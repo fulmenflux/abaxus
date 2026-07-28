@@ -38,7 +38,7 @@ type IngestSubscriberWorker struct {
 
 // NewIngestSubscriberWorker creates a worker from the application container.
 func NewIngestSubscriberWorker(app *container.App) *IngestSubscriberWorker {
-	repo := events.NewRepository(app.EventStore, app.Queue)
+	repo := events.NewRepository(app.EventStore, app.Queue, app.DB)
 	return &IngestSubscriberWorker{
 		sub:     app.IngestSubscriber,
 		svc:     events.NewEventService(repo, app.Metrics),
@@ -74,13 +74,13 @@ func (w *IngestSubscriberWorker) handle(ctx context.Context, msg queue.IngestMes
 	}
 
 	var (
-		eventID   string
-		idempotent bool
-		ingestErr  error
+		eventID      string
+		ingestStatus string
+		ingestErr    error
 	)
 
 	for attempt := range ingestMaxRetries + 1 {
-		eventID, idempotent, ingestErr = w.svc.Ingest(ctx, input, events.SourceKafka)
+		eventID, ingestStatus, ingestErr = w.svc.Ingest(ctx, input, events.SourceKafka)
 		if ingestErr == nil {
 			break
 		}
@@ -120,14 +120,16 @@ func (w *IngestSubscriberWorker) handle(ctx context.Context, msg queue.IngestMes
 		return ingestErr
 	}
 
-	if idempotent {
+	switch ingestStatus {
+	case events.StatusIdempotent:
 		w.log.Debug().Str("event_id", eventID).Str("msg_id", msg.ID).
 			Msg("ingest: duplicate event deduplicated")
-		w.metrics.EventsDeduped.Inc()
-	} else {
+	case events.StatusQuarantined:
+		w.log.Debug().Str("event_id", eventID).Str("msg_id", msg.ID).
+			Msg("ingest: event quarantined (late-event policy)")
+	default:
 		w.log.Debug().Str("event_id", eventID).Str("msg_id", msg.ID).
 			Msg("ingest: event accepted")
-		w.metrics.EventsIngested.WithLabelValues(input.Type, "accepted").Inc()
 	}
 
 	return nil

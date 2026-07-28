@@ -85,6 +85,11 @@ func (w *Worker) processBatch(ctx context.Context, workerID string) int {
 		// key), inserted=false — skip to avoid double-counting usage.
 		if inserted {
 			periodStart := time.Date(evt.Time.Year(), evt.Time.Month(), 1, 0, 0, 0, 0, time.UTC)
+			// route_to_next_period (ADR-002) reassigns which period this event
+			// aggregates into, without rewriting the stored event_time itself.
+			if evt.AggregationPeriodOverride != nil {
+				periodStart = *evt.AggregationPeriodOverride
+			}
 			periodEnd := periodStart.AddDate(0, 1, 0)
 			_ = w.store.UpsertAggregate(ctx, evt, periodStart, periodEnd)
 		}

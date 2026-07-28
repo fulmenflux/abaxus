@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/middleware"
@@ -45,10 +46,51 @@ func (r *postgresUsageRepository) GetMetricAggregationType(ctx context.Context, 
 	return aggType, err
 }
 
+func (r *postgresUsageRepository) ListAggregatesInRange(ctx context.Context, customerID, metricKey string, periodStart, periodEnd time.Time) ([]AggregateRow, error) {
+	q := `SELECT ua.customer_id, ua.metric_key, ua.period_start, ua.period_end, ua.agg_value, ua.event_count, m.aggregation_type
+		 FROM usage_aggregates ua
+		 JOIN metrics m ON m.key = ua.metric_key
+		 WHERE ua.period_start >= $1 AND ua.period_start < $2`
+	args := []any{periodStart, periodEnd}
+	idx := 3
+	if customerID != "" {
+		q += fmt.Sprintf(` AND ua.customer_id = $%d`, idx)
+		args = append(args, customerID)
+		idx++
+	}
+	if metricKey != "" {
+		q += fmt.Sprintf(` AND ua.metric_key = $%d`, idx)
+		args = append(args, metricKey)
+		idx++
+	}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += fmt.Sprintf(` AND ua.project_id = $%d`, idx)
+		args = append(args, pid)
+	}
+	q += ` ORDER BY ua.customer_id, ua.metric_key, ua.period_start`
+
+	rows, err := r.db.Query(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var items []AggregateRow
+	for rows.Next() {
+		var a AggregateRow
+		if err := rows.Scan(&a.CustomerID, &a.MetricKey, &a.PeriodStart, &a.PeriodEnd,
+			&a.AggValue, &a.EventCount, &a.AggregationType); err != nil {
+			continue
+		}
+		items = append(items, a)
+	}
+	return items, rows.Err()
+}
+
 func (r *postgresUsageRepository) CountLateEvents(ctx context.Context, customerID, metricKey string, periodStart, periodEnd time.Time) (int64, error) {
 	q := `SELECT COUNT(*) FROM events
-		 WHERE customer_id = $1 AND metric_key = $2
-		 AND timestamp >= $3 AND timestamp < $4 AND received_at > $4`
+		 WHERE subject = $1 AND type = $2
+		 AND event_time >= $3 AND event_time < $4 AND received_at > $4`
 	args := []any{customerID, metricKey, periodStart, periodEnd}
 	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
 		q += ` AND project_id = $5`
