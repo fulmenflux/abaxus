@@ -14,12 +14,13 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domains/health"
 	"github.com/abaxus/abaxus-api/internal/domains/invoices"
 	domainmetrics "github.com/abaxus/abaxus-api/internal/domains/metrics"
-	"github.com/abaxus/abaxus-api/internal/domains/projects"
-	"github.com/abaxus/abaxus-api/internal/domains/settings"
 	"github.com/abaxus/abaxus-api/internal/domains/priceplans"
 	"github.com/abaxus/abaxus-api/internal/domains/pricing"
+	"github.com/abaxus/abaxus-api/internal/domains/projects"
+	"github.com/abaxus/abaxus-api/internal/domains/settings"
 	"github.com/abaxus/abaxus-api/internal/domains/subscriptions"
 	"github.com/abaxus/abaxus-api/internal/domains/usage"
+	"github.com/abaxus/abaxus-api/internal/domains/webhooks"
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/adaptor"
@@ -63,6 +64,7 @@ func Build(app *container.App) *fiber.App {
 	auditLogsH := auditlogs.New(app)
 	entitlementsH := entitlements.New(app)
 	projectsH := projects.New(app)
+	webhooksH := webhooks.New(app)
 
 	fiberApp.Get("/health", healthH.Live)
 	fiberApp.Get("/health/ready", healthH.Ready)
@@ -88,6 +90,7 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/usage/summary", usageH.Summary)
 	sec.Post("/usage/compute", usageH.Compute)
 	sec.Post("/usage/verify", usageH.Verify)
+	sec.Post("/usage/export", usageH.Export)
 
 	sec.Post("/price-plans", pricePlansH.Create)
 	sec.Get("/price-plans", pricePlansH.List)
@@ -146,6 +149,11 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/projects/:id", projectsH.Get)
 	sec.Patch("/projects/:id", projectsH.Patch)
 	sec.Delete("/projects/:id", projectsH.Archive)
+
+	sec.Post("/webhooks/subscriptions", webhooksH.Create)
+	sec.Get("/webhooks/subscriptions", webhooksH.List)
+	sec.Delete("/webhooks/subscriptions/:id", webhooksH.Delete)
+	sec.Get("/webhooks/subscriptions/:id/deliveries", webhooksH.ListDeliveries)
 
 	return fiberApp
 }

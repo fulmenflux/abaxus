@@ -22,6 +22,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/pgdb"
 	"github.com/abaxus/abaxus-api/internal/pgq"
 	"github.com/abaxus/abaxus-api/internal/queue"
+	"github.com/abaxus/abaxus-api/internal/webhooks"
 	"github.com/rs/zerolog"
 )
 
@@ -63,6 +64,10 @@ func main() {
 
 	// ── Audit writer ──────────────────────────────────────────────────────────
 	auditWriter := audit.New(pool, logger)
+
+	// ── Webhooks (Phase 5) ────────────────────────────────────────────────────
+	webhooksWriter := webhooks.New(pool, logger)
+	webhookDeliveryWorker := webhooks.NewDeliveryWorker(pool, cfg.Security.EncryptionKey, logger)
 
 	// ── Event store ───────────────────────────────────────────────────────────
 	var evtStore eventstore.EventStore
@@ -134,6 +139,7 @@ func main() {
 		Log:              logger,
 		Metrics:          metrics,
 		Audit:            auditWriter,
+		Webhooks:         webhooksWriter,
 		PaymentsSvc:      payments.NewService(pool, cfg.Security.EncryptionKey),
 		Queue:            eventQueue,
 		IngestSubscriber: ingestSubscriber,
@@ -181,6 +187,12 @@ func main() {
 	go func() {
 		defer wg.Done()
 		ingestWorker.Start(ctx)
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		webhookDeliveryWorker.Start(ctx)
 	}()
 
 	// ── HTTP server ───────────────────────────────────────────────────────────

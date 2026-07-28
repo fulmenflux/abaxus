@@ -21,6 +21,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/pgq"
 	"github.com/abaxus/abaxus-api/internal/queue"
 	"github.com/abaxus/abaxus-api/internal/server"
+	"github.com/abaxus/abaxus-api/internal/webhooks"
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
@@ -86,6 +87,7 @@ type E2ESuite struct {
 
 	pgContainer testcontainers.Container
 	db          *pgxpool.Pool
+	connStr     string
 	app         *fiber.App
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -116,6 +118,7 @@ func (s *E2ESuite) SetupSuite() {
 
 	connStr, err := pgCtr.ConnectionString(s.ctx, "sslmode=disable")
 	require.NoError(s.T(), err)
+	s.connStr = connStr
 
 	// Build pool.
 	pool, err := pgdb.New(s.ctx, connStr, pgdb.PoolOptions{
@@ -152,11 +155,18 @@ func (s *E2ESuite) SetupSuite() {
 	auditWriter := audit.New(pool, zerolog.Nop())
 	go auditWriter.Run(s.ctx)
 
+	// Webhooks writer + delivery worker — same as the audit writer above,
+	// must be wired for real so webhook_deliveries actually get attempted.
+	webhooksWriter := webhooks.New(pool, zerolog.Nop())
+	webhookDeliveryWorker := webhooks.NewDeliveryWorker(pool, testEncryptKey, zerolog.Nop())
+	go webhookDeliveryWorker.Start(s.ctx)
+
 	appContainer := &container.App{
 		Cfg:        cfg,
 		DB:         pool,
 		Metrics:    getMetrics(),
 		Audit:      auditWriter,
+		Webhooks:   webhooksWriter,
 		Queue:      queue.NewPostgres(pool),
 		EventStore: eventstore.NewPostgres(pool),
 	}
@@ -642,7 +652,7 @@ func (s *E2ESuite) TestOutcomeBasedBilling() {
 		"display_name":     "Resolved Tickets",
 		"aggregation_type": "sum",
 		"value_type":       "decimal",
-		"filterable_props":  []string{"outcome_type", "agent_run_id", "model"},
+		"filterable_props": []string{"outcome_type", "agent_run_id", "model"},
 	}, &metric)
 	assert.Equal(t, "resolved_tickets", metric.Key)
 	assert.Equal(t, "sum", metric.AggregationType)
@@ -671,8 +681,12 @@ func (s *E2ESuite) TestOutcomeBasedBilling() {
 
 	// ── 3. Create customer and subscription ───────────────────────────────────
 
-	type customerResp struct{ ID string `json:"id"` }
-	type subResp struct{ ID string `json:"id"` }
+	type customerResp struct {
+		ID string `json:"id"`
+	}
+	type subResp struct {
+		ID string `json:"id"`
+	}
 
 	var cust customerResp
 	s.post("/v1/customers", map[string]any{

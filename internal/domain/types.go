@@ -280,15 +280,86 @@ type UsageVerifyMeta struct {
 	Scope string `json:"scope"`
 }
 
+// ── Usage/ledger export sinks (ADR-007's concrete surface, Phase 5) ─────────
+//
+// POST /v1/usage/export computes materialised usage_aggregates rows for a
+// window and hands them to a pluggable export.Sink. OSS ships two sinks:
+// "postgres" (bulk-load into an operator-supplied destination table via the
+// COPY protocol — a reverse-ETL sink for self-hosters) and "webhook" (deliver
+// via the webhooks domain's signed, retried pipeline). S3/Parquet and other
+// warehouse sinks are commercial, operator-supplied implementations of the
+// same export.Sink interface — no cloud SDK dependency ships in OSS.
+
+type ExportDestination struct {
+	// DSN and Table are required when Sink == "postgres".
+	DSN   string `json:"dsn,omitempty"`
+	Table string `json:"table,omitempty"`
+}
+
+type UsageExportRequest struct {
+	CustomerID  string            `json:"customer_id,omitempty"`
+	MetricKey   string            `json:"metric_key,omitempty"`
+	PeriodStart string            `json:"period_start"`
+	PeriodEnd   string            `json:"period_end"`
+	Sink        string            `json:"sink"` // "postgres" | "webhook"
+	Destination ExportDestination `json:"destination,omitempty"`
+}
+
+type UsageExportResult struct {
+	Sink     string `json:"sink"`
+	RowCount int    `json:"row_count"`
+	Status   string `json:"status"`
+}
+
+// ── Webhooks (interop surface, Phase 5) ──────────────────────────────────────
+
+// WebhookSubscription is a registered outbound delivery target. EventTypes
+// entries are matched against the event_type published via webhooks.Writer;
+// "*" subscribes to everything.
+type WebhookSubscription struct {
+	ID         string    `json:"id"`
+	URL        string    `json:"url"`
+	EventTypes []string  `json:"event_types"`
+	Active     bool      `json:"active"`
+	CreatedAt  time.Time `json:"created_at,omitempty"`
+}
+
+type WebhookSubscriptionInput struct {
+	URL        string   `json:"url"`
+	EventTypes []string `json:"event_types"`
+}
+
+// WebhookSubscriptionCreateResponse includes Secret exactly once, at creation
+// time — it is never retrievable again (only its encrypted form is stored),
+// matching the api_keys raw-key-shown-once pattern.
+type WebhookSubscriptionCreateResponse struct {
+	WebhookSubscription
+	Secret string `json:"secret"`
+}
+
+// WebhookDelivery is one delivery attempt cycle for one subscription+event,
+// exposed read-only for delivery observability/debugging.
+type WebhookDelivery struct {
+	ID             int64      `json:"id"`
+	SubscriptionID string     `json:"subscription_id"`
+	EventType      string     `json:"event_type"`
+	Status         string     `json:"status"`
+	AttemptCount   int        `json:"attempt_count"`
+	MaxAttempts    int        `json:"max_attempts"`
+	LastError      string     `json:"last_error,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	DeliveredAt    *time.Time `json:"delivered_at,omitempty"`
+}
+
 // ── Entitlements ──────────────────────────────────────────────────────────────
 
 // EntitlementInput is accepted inside a price plan body at creation time.
 type EntitlementInput struct {
-	FeatureKey  string          `json:"feature_key"`
-	DisplayName string          `json:"display_name"`
+	FeatureKey  string `json:"feature_key"`
+	DisplayName string `json:"display_name"`
 	// Type is "boolean", "limit", or "custom".
-	Type      string          `json:"type"`
-	Value     json.RawMessage `json:"value"`
+	Type  string          `json:"type"`
+	Value json.RawMessage `json:"value"`
 	// MetricKey links a "limit" entitlement to a tracked metric so that
 	// current_usage is automatically populated from usage_aggregates.
 	MetricKey string `json:"metric_key,omitempty"`
@@ -403,8 +474,8 @@ type FlatFeeProps struct {
 type SubscriptionAmendment struct {
 	ID               string          `json:"id"`
 	SubscriptionID   string          `json:"subscription_id"`
-	Type             string          `json:"type"`    // plan_change | override_update | pause | resume | cancel
-	Status           string          `json:"status"`  // scheduled | applied | cancelled
+	Type             string          `json:"type"`   // plan_change | override_update | pause | resume | cancel
+	Status           string          `json:"status"` // scheduled | applied | cancelled
 	EffectiveAt      time.Time       `json:"effective_at"`
 	ApplyAtPeriodEnd bool            `json:"apply_at_period_end"`
 	Payload          json.RawMessage `json:"payload"`
@@ -414,9 +485,9 @@ type SubscriptionAmendment struct {
 }
 
 type AmendmentInput struct {
-	Type             string          `json:"type"`
-	EffectiveAt      string          `json:"effective_at,omitempty"`
-	ApplyAtPeriodEnd bool            `json:"apply_at_period_end"`
+	Type             string `json:"type"`
+	EffectiveAt      string `json:"effective_at,omitempty"`
+	ApplyAtPeriodEnd bool   `json:"apply_at_period_end"`
 	// plan_change fields
 	NewPlanID      string `json:"new_plan_id,omitempty"`
 	NewPlanVersion string `json:"new_plan_version,omitempty"`
@@ -555,8 +626,8 @@ type InvoiceInput struct {
 type InvoiceEvent struct {
 	ID        string          `json:"id"`
 	InvoiceID string          `json:"invoice_id"`
-	Type      string          `json:"type"`   // issued, email_sent, email_viewed, payment_charged, payment_failed
-	Actor     string          `json:"actor"`  // system, user, worker
+	Type      string          `json:"type"`  // issued, email_sent, email_viewed, payment_charged, payment_failed
+	Actor     string          `json:"actor"` // system, user, worker
 	Metadata  json.RawMessage `json:"metadata,omitempty"`
 	CreatedAt time.Time       `json:"created_at"`
 }
@@ -583,10 +654,10 @@ type CustomerDetail struct {
 }
 
 type CustomerInput struct {
-	ID              string            `json:"id,omitempty"`
-	Name            string            `json:"name"`
-	BillingProvider string            `json:"billing_provider,omitempty"`
-	Metadata        map[string]string `json:"metadata,omitempty"`
+	ID              string              `json:"id,omitempty"`
+	Name            string              `json:"name"`
+	BillingProvider string              `json:"billing_provider,omitempty"`
+	Metadata        map[string]string   `json:"metadata,omitempty"`
 	PaymentMethod   *PaymentMethodInput `json:"payment_method,omitempty"`
 }
 
@@ -628,8 +699,8 @@ type WiseCredentials struct {
 type AdyenCredentials struct {
 	APIKey          string `json:"api_key"`
 	MerchantAccount string `json:"merchant_account"`
-	ClientKey       string `json:"client_key"`       // browser-side key for Drop-in
-	Environment     string `json:"environment"`      // "test" | "live"
+	ClientKey       string `json:"client_key"`                // browser-side key for Drop-in
+	Environment     string `json:"environment"`               // "test" | "live"
 	LiveURLPrefix   string `json:"live_url_prefix,omitempty"` // required for live
 }
 
@@ -675,10 +746,10 @@ type PaymentMethod struct {
 // The caller submits the provider-issued token (e.g. Stripe pm_xxx) — never
 // raw card numbers. The API encrypts the token before persisting.
 type PaymentMethodInput struct {
-	Provider              string `json:"provider"`                          // 'stripe'
-	ProviderCustomerID    string `json:"provider_customer_id,omitempty"`    // Stripe cus_xxx
-	ProviderPaymentMethod string `json:"provider_payment_method"`           // Stripe pm_xxx
-	Type                  string `json:"type"`                              // 'card'
+	Provider              string `json:"provider"`                       // 'stripe'
+	ProviderCustomerID    string `json:"provider_customer_id,omitempty"` // Stripe cus_xxx
+	ProviderPaymentMethod string `json:"provider_payment_method"`        // Stripe pm_xxx
+	Type                  string `json:"type"`                           // 'card'
 	DisplayBrand          string `json:"display_brand,omitempty"`
 	DisplayLast4          string `json:"display_last4,omitempty"`
 	DisplayExpMonth       int    `json:"display_exp_month,omitempty"`

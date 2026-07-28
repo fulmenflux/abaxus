@@ -386,6 +386,40 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_logs_seq ON audit_logs (seq);
 -- events, whose properties are validated as domain.OutcomePayload at
 -- ingest time instead of accepted as free-form JSON.
 ALTER TABLE metrics ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'counter';
+
+-- Webhooks: outbound event delivery (interop surface, Phase 5). secret_enc is
+-- AES-256-GCM encrypted (internal/encryption) with the server's encryption
+-- key — the server needs the plaintext back to compute HMAC signatures at
+-- delivery time, so (unlike api_keys) this cannot be hash-only.
+CREATE TABLE IF NOT EXISTS webhook_subscriptions (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL DEFAULT 'proj_default',
+    url         TEXT NOT NULL,
+    secret_enc  TEXT NOT NULL,
+    event_types TEXT[] NOT NULL,
+    active      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_subs_project ON webhook_subscriptions (project_id, active);
+
+-- One row per (subscription, event) delivery attempt cycle. Mirrors the
+-- event_queue SKIP LOCKED claim pattern, with retry/backoff/DLQ fields the
+-- generic queue.Queue interface doesn't model (attempt_count, next_attempt_at).
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id              BIGSERIAL PRIMARY KEY,
+    subscription_id TEXT NOT NULL REFERENCES webhook_subscriptions(id) ON DELETE CASCADE,
+    event_type      TEXT NOT NULL,
+    payload         JSONB NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending', -- pending | processing | delivered | dead_letter
+    attempt_count   INT NOT NULL DEFAULT 0,
+    max_attempts    INT NOT NULL DEFAULT 8,
+    next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_error      TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivered_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries (status, next_attempt_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_sub ON webhook_deliveries (subscription_id, id DESC);
 `
 
 // Run executes all DDL migrations idempotently.

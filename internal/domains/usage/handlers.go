@@ -10,8 +10,11 @@ import (
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/export"
 	"github.com/abaxus/abaxus-api/internal/httputil"
 	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/middleware"
+	"github.com/abaxus/abaxus-api/internal/webhooks"
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,13 +26,14 @@ import (
 type Handler struct {
 	repo UsageRepository
 	// db is retained specifically for aggregation.ParseSQL which requires an Executor.
-	db  *pgxpool.Pool
-	log zerolog.Logger
+	db       *pgxpool.Pool
+	log      zerolog.Logger
+	webhooks *webhooks.Writer
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	return &Handler{repo: NewPostgresRepository(app.DB), db: app.DB, log: app.Log}
+	return &Handler{repo: NewPostgresRepository(app.DB), db: app.DB, log: app.Log, webhooks: app.Webhooks}
 }
 
 // Summary handles GET /v1/usage/summary — serves from materialised aggregates.
@@ -212,5 +216,80 @@ func (h *Handler) Verify(c *fiber.Ctx) error {
 		Drifted:      drifted,
 		ComputedAt:   time.Now().UTC(),
 		Meta:         domain.UsageVerifyMeta{Scope: "point_in_time_single_instance"},
+	})
+}
+
+// Export handles POST /v1/usage/export (ADR-007's concrete surface, Phase 5):
+// computes materialised usage_aggregates rows for a window and hands them to
+// a pluggable export.Sink. "postgres" bulk-loads into an operator-supplied
+// destination table via COPY; "webhook" delivers through the webhooks
+// domain's signed, retried pipeline as a single "usage.export.completed"
+// event. S3/Parquet and other warehouse sinks are commercial extensions of
+// the same export.Sink interface (see internal/export package doc).
+func (h *Handler) Export(c *fiber.Ctx) error {
+	var req domain.UsageExportRequest
+	if !apperr.ReadJSON(c, &req) {
+		return nil
+	}
+	if req.PeriodStart == "" || req.PeriodEnd == "" {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"period_start and period_end are required", "")
+	}
+	if req.Sink != "postgres" && req.Sink != "webhook" {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			`sink must be "postgres" or "webhook"`, "sink")
+	}
+	periodStart, err := time.Parse(time.RFC3339, req.PeriodStart)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"period_start must be ISO8601", "period_start")
+	}
+	periodEnd, err := time.Parse(time.RFC3339, req.PeriodEnd)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"period_end must be ISO8601", "period_end")
+	}
+	if req.Sink == "postgres" && (req.Destination.DSN == "" || req.Destination.Table == "") {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"destination.dsn and destination.table are required for the postgres sink", "destination")
+	}
+
+	aggRows, err := h.repo.ListAggregatesInRange(c.UserContext(), req.CustomerID, req.MetricKey, periodStart, periodEnd)
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
+			"Failed to list usage aggregates", "")
+	}
+	rows := make([]export.Row, len(aggRows))
+	for i, r := range aggRows {
+		rows[i] = export.Row{
+			CustomerID: r.CustomerID, MetricKey: r.MetricKey,
+			PeriodStart: r.PeriodStart, PeriodEnd: r.PeriodEnd,
+			Value: r.AggValue, EventCount: r.EventCount,
+		}
+	}
+
+	var sent int
+	switch req.Sink {
+	case "postgres":
+		sink := export.PostgresSink{DSN: req.Destination.DSN, Table: req.Destination.Table}
+		sent, err = sink.Send(c.UserContext(), rows)
+	case "webhook":
+		projectID := middleware.ProjectIDFromContext(c.UserContext())
+		if projectID == "" {
+			projectID = "proj_default"
+		}
+		err = h.webhooks.Publish(c.UserContext(), projectID, "usage.export.completed", map[string]any{
+			"row_count": len(rows), "customer_id": req.CustomerID, "metric_key": req.MetricKey,
+			"period_start": periodStart, "period_end": periodEnd, "rows": rows,
+		})
+		sent = len(rows)
+	}
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
+			fmt.Sprintf("Export to %s sink failed: %s", req.Sink, err.Error()), "")
+	}
+
+	return apperr.WriteJSON(c, fiber.StatusOK, domain.UsageExportResult{
+		Sink: req.Sink, RowCount: sent, Status: "completed",
 	})
 }
