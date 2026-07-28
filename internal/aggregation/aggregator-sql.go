@@ -94,7 +94,10 @@ func sqlFor(t Type) string {
 			" AND e2.type = events.type" +
 			" AND e2.event_time >= events.event_time ORDER BY e2.event_time DESC LIMIT 1)"
 	case UniqueCount:
-		return "COUNT(DISTINCT properties->>'user_id')::DECIMAL(20,10)"
+		// Outcome-kind metrics (ADR-006) naturally dedupe by agent_run_id;
+		// plain counters dedupe by user_id. COALESCE keeps one aggregation
+		// type serving both without a per-metric SQL branch.
+		return "COUNT(DISTINCT COALESCE(properties->>'agent_run_id', properties->>'user_id'))::DECIMAL(20,10)"
 	default:
 		return "SUM(value)"
 	}

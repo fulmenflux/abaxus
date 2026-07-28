@@ -26,10 +26,10 @@ func (r *postgresMetricRepository) Insert(ctx context.Context, m domain.Metric) 
 		projectID = "proj_default"
 	}
 	_, err := r.db.Exec(ctx,
-		`INSERT INTO metrics (key, display_name, aggregation_type, value_type, filterable_props, project_id, clock_skew_tolerance_seconds, late_event_policy)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		`INSERT INTO metrics (key, display_name, aggregation_type, value_type, filterable_props, project_id, clock_skew_tolerance_seconds, late_event_policy, kind)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 		m.Key, m.DisplayName, m.AggregationType, m.ValueType, m.FilterableProps, projectID,
-		m.ClockSkewToleranceSeconds, m.LateEventPolicy,
+		m.ClockSkewToleranceSeconds, m.LateEventPolicy, m.Kind,
 	)
 	return err
 }
@@ -40,7 +40,7 @@ func (r *postgresMetricRepository) List(ctx context.Context, activeOnly bool) ([
 	idx := 1
 	query := `SELECT key, display_name, aggregation_type, value_type,
 	           filterable_props, active, created_at,
-	           clock_skew_tolerance_seconds, late_event_policy FROM metrics WHERE 1=1`
+	           clock_skew_tolerance_seconds, late_event_policy, kind FROM metrics WHERE 1=1`
 	if projectID != "" {
 		query += fmt.Sprintf(` AND project_id = $%d`, idx)
 		args = append(args, projectID)
@@ -64,7 +64,7 @@ func (r *postgresMetricRepository) List(ctx context.Context, activeOnly bool) ([
 		var createdAt time.Time
 		if err := rows.Scan(&m.Key, &m.DisplayName, &m.AggregationType, &m.ValueType,
 			&m.FilterableProps, &m.Active, &createdAt,
-			&m.ClockSkewToleranceSeconds, &m.LateEventPolicy); err != nil {
+			&m.ClockSkewToleranceSeconds, &m.LateEventPolicy, &m.Kind); err != nil {
 			continue
 		}
 		m.CreatedAt = createdAt.Format(time.RFC3339)

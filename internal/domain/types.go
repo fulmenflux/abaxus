@@ -175,6 +175,22 @@ type Metric struct {
 	// reject | quarantine (ADR-002). Empty on read is normalised to the
 	// config default.
 	LateEventPolicy string `json:"late_event_policy,omitempty"`
+
+	// Kind distinguishes plain usage counters from agentic outcome events
+	// (ADR-006): "counter" (default) | "outcome". Events ingested against an
+	// "outcome" metric must carry a validated OutcomePayload in properties
+	// instead of free-form JSON. Immutable after creation, like AggregationType.
+	Kind string `json:"kind,omitempty"`
+}
+
+// OutcomePayload is the validated properties shape required for events
+// ingested against a Metric with Kind == "outcome" (ADR-006): agentic
+// billing needs a discrete outcome_type plus optional run/model context,
+// rather than arbitrary free-form properties.
+type OutcomePayload struct {
+	OutcomeType string `json:"outcome_type"`
+	AgentRunID  string `json:"agent_run_id,omitempty"`
+	Model       string `json:"model,omitempty"`
 }
 
 // ── Usage ────────────────────────────────────────────────────────────────────

@@ -54,6 +54,17 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
 			"clock_skew_tolerance_seconds must be >= 0", "clock_skew_tolerance_seconds")
 	}
+	if m.Kind == "" {
+		m.Kind = config.DefaultMetricKind
+	} else if !config.IsValidMetricKind(m.Kind) {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"kind must be one of: counter, outcome", "kind")
+	}
+	if m.Kind == config.MetricKindOutcome &&
+		m.AggregationType != string(aggregation.Count) && m.AggregationType != string(aggregation.UniqueCount) {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"outcome metrics must use aggregation_type count or unique_count", "aggregation_type")
+	}
 	m.Active = true
 
 	if err := h.repo.Insert(c.UserContext(), m); err != nil {

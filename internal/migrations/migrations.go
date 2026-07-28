@@ -380,6 +380,12 @@ ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS prev_hash TEXT NOT NULL DEFAULT 
 ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE audit_logs ALTER COLUMN metadata TYPE TEXT USING metadata::text;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_logs_seq ON audit_logs (seq);
+
+-- ADR-006: first-class outcome/agentic billing. kind distinguishes plain
+-- usage counters (default, matches pre-ADR-006 behaviour) from outcome
+-- events, whose properties are validated as domain.OutcomePayload at
+-- ingest time instead of accepted as free-form JSON.
+ALTER TABLE metrics ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'counter';
 `
 
 // Run executes all DDL migrations idempotently.

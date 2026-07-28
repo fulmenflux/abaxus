@@ -48,12 +48,21 @@ func (s *eventService) Ingest(ctx context.Context, input domain.EventInput, sour
 		return "", "", apiErr
 	}
 
-	clockSkewSeconds, lateEventPolicy, err := s.repo.GetMetricPolicy(ctx, projectID, evt.Type)
+	clockSkewSeconds, lateEventPolicy, metricKind, err := s.repo.GetMetricPolicy(ctx, projectID, evt.Type)
 	if err != nil {
 		// Metric not registered (or lookup failed) — fall back to config
 		// defaults. Metric pre-registration isn't required at ingest time.
 		clockSkewSeconds = config.DefaultClockSkewToleranceSeconds
 		lateEventPolicy = config.DefaultLateEventPolicy
+		metricKind = config.DefaultMetricKind
+	}
+
+	if metricKind == config.MetricKindOutcome {
+		var outcome domain.OutcomePayload
+		if err := json.Unmarshal(evt.Data.Properties, &outcome); err != nil || outcome.OutcomeType == "" {
+			return "", "", &domain.APIError{Code: "VALIDATION_ERROR",
+				Message: "properties.outcome_type is required for outcome-kind metrics", Field: "data.properties.outcome_type"}
+		}
 	}
 
 	now := time.Now().UTC()

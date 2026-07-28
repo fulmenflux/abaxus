@@ -77,17 +77,17 @@ func (r *eventRepository) Histogram(ctx context.Context, f HistogramFilter) ([]d
 	return r.store.Histogram(ctx, eventstore.HistogramFilter(f))
 }
 
-func (r *eventRepository) GetMetricPolicy(ctx context.Context, projectID, metricKey string) (int, string, error) {
-	q := `SELECT clock_skew_tolerance_seconds, late_event_policy FROM metrics WHERE key = $1`
+func (r *eventRepository) GetMetricPolicy(ctx context.Context, projectID, metricKey string) (int, string, string, error) {
+	q := `SELECT clock_skew_tolerance_seconds, late_event_policy, kind FROM metrics WHERE key = $1`
 	args := []any{metricKey}
 	if projectID != "" {
 		q += ` AND project_id = $2`
 		args = append(args, projectID)
 	}
 	var clockSkewSeconds int
-	var lateEventPolicy string
-	err := r.db.QueryRow(ctx, q, args...).Scan(&clockSkewSeconds, &lateEventPolicy)
-	return clockSkewSeconds, lateEventPolicy, err
+	var lateEventPolicy, kind string
+	err := r.db.QueryRow(ctx, q, args...).Scan(&clockSkewSeconds, &lateEventPolicy, &kind)
+	return clockSkewSeconds, lateEventPolicy, kind, err
 }
 
 func (r *eventRepository) QuarantineEvent(ctx context.Context, evt domain.Event, reason string) error {

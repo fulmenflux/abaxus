@@ -61,7 +61,29 @@ const (
 	// are simply accepted into their own, now-reopened period) so this
 	// migration does not change default behaviour for existing metrics.
 	DefaultLateEventPolicy = LateEventAcceptIntoOpenPeriod
+
+	// Metric kinds (ADR-006): "counter" is a plain usage counter (the only
+	// kind that existed before this ADR); "outcome" is an agentic/outcome
+	// billing event whose properties must be a validated OutcomePayload
+	// (outcome_type required) instead of free-form JSON.
+	MetricKindCounter = "counter"
+	MetricKindOutcome = "outcome"
+
+	// DefaultMetricKind applies when a metric hasn't set kind. Matches
+	// pre-ADR-006 behaviour: no metric predates this change with anything
+	// but plain counter semantics.
+	DefaultMetricKind = MetricKindCounter
 )
+
+// IsValidMetricKind reports whether s is a known metric kind (ADR-006).
+func IsValidMetricKind(s string) bool {
+	switch s {
+	case MetricKindCounter, MetricKindOutcome:
+		return true
+	default:
+		return false
+	}
+}
 
 // IsValidLateEventPolicy reports whether s is one of the four late-event
 // policy values.
