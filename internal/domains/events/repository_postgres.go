@@ -35,12 +35,20 @@ func NewPostgresRepository(store eventstore.EventStore, q queue.Queue) EventRepo
 	return NewRepository(store, q)
 }
 
-func (r *eventRepository) CheckIdempotency(ctx context.Context, key string) (bool, string, error) {
-	return r.store.CheckIdempotency(ctx, idgen.HashKey(key))
+// idempotencyHash derives the dedup key hash from the CloudEvents identity
+// pair. Per ADR-003/ADR-005, (source, id) — not id alone — is the unit of
+// identity; project scoping is handled separately by the caller (project_id
+// is a plain column, not part of the hash, so it stays queryable/indexable).
+func idempotencyHash(source, id string) string {
+	return idgen.HashKey(source + "\x1f" + id)
 }
 
-func (r *eventRepository) StoreIdempotencyKey(ctx context.Context, key, eventID string) error {
-	return r.store.StoreIdempotencyKey(ctx, idgen.HashKey(key), eventID)
+func (r *eventRepository) CheckIdempotency(ctx context.Context, projectID, source, id string) (bool, string, error) {
+	return r.store.CheckIdempotency(ctx, projectID, idempotencyHash(source, id))
+}
+
+func (r *eventRepository) StoreIdempotencyKey(ctx context.Context, projectID, source, id, eventID string) error {
+	return r.store.StoreIdempotencyKey(ctx, projectID, idempotencyHash(source, id), eventID)
 }
 
 func (r *eventRepository) EnqueueEvent(ctx context.Context, eventID string, payload []byte) error {

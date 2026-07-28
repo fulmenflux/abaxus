@@ -84,7 +84,7 @@ func (w *Worker) processBatch(ctx context.Context, workerID string) int {
 		// inserted. If Ingest hit ON CONFLICT DO NOTHING (duplicate idempotency
 		// key), inserted=false — skip to avoid double-counting usage.
 		if inserted {
-			periodStart := time.Date(evt.Timestamp.Year(), evt.Timestamp.Month(), 1, 0, 0, 0, 0, time.UTC)
+			periodStart := time.Date(evt.Time.Year(), evt.Time.Month(), 1, 0, 0, 0, 0, time.UTC)
 			periodEnd := periodStart.AddDate(0, 1, 0)
 			_ = w.store.UpsertAggregate(ctx, evt, periodStart, periodEnd)
 		}

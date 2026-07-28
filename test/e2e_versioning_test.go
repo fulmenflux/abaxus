@@ -182,12 +182,14 @@ func (s *E2ESuite) TestPricePlanVersioning_PreciseInvoices() {
 		batch := make([]map[string]any, 100)
 		for i := range batch {
 			batch[i] = map[string]any{
-				"customer_id":     custStorage.ID,
-				"subscription_id": subStorage.ID,
-				"metric_key":      "storage_gb",
-				"value":           "1",
-				"timestamp":       eventTS(b),
-				"idempotency_key": fmt.Sprintf("ver-storage-b%d-e%d", b, i),
+				"id":      fmt.Sprintf("ver-storage-b%d-e%d", b, i),
+				"type":    "storage_gb",
+				"subject": custStorage.ID,
+				"time":    eventTS(b),
+				"data": map[string]any{
+					"subscription_id": subStorage.ID,
+					"value":           "1",
+				},
 			}
 		}
 		sendBatch(batch)
@@ -198,12 +200,14 @@ func (s *E2ESuite) TestPricePlanVersioning_PreciseInvoices() {
 		batch := make([]map[string]any, 100)
 		for i := range batch {
 			batch[i] = map[string]any{
-				"customer_id":     custTransfer.ID,
-				"subscription_id": subTransfer.ID,
-				"metric_key":      "data_transfer_gb",
-				"value":           "1",
-				"timestamp":       eventTS(b),
-				"idempotency_key": fmt.Sprintf("ver-transfer-b%d-e%d", b, i),
+				"id":      fmt.Sprintf("ver-transfer-b%d-e%d", b, i),
+				"type":    "data_transfer_gb",
+				"subject": custTransfer.ID,
+				"time":    eventTS(b),
+				"data": map[string]any{
+					"subscription_id": subTransfer.ID,
+					"value":           "1",
+				},
 			}
 		}
 		sendBatch(batch)

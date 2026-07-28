@@ -233,7 +233,7 @@ func (s *E2ESuite) waitForEvents(customerID string, want int) {
 		case <-ticker.C:
 			var count int
 			_ = s.db.QueryRow(s.ctx,
-				`SELECT COUNT(*) FROM events WHERE customer_id = $1`, customerID,
+				`SELECT COUNT(*) FROM events WHERE subject = $1`, customerID,
 			).Scan(&count)
 			if count >= want {
 				return
@@ -426,12 +426,14 @@ func (s *E2ESuite) TestHappyFlow_SMSBilling() {
 			var batch []map[string]any
 			for i := 0; i < batchSize; i++ {
 				batch = append(batch, map[string]any{
-					"customer_id":     customerID,
-					"subscription_id": subscriptionID,
-					"metric_key":      "sms_sent",
-					"value":           fmt.Sprintf("%d", value),
-					"timestamp":       eventTS(idx % 28),
-					"idempotency_key": fmt.Sprintf("%s-batch%d-evt%d", baseKey, b, i),
+					"id":      fmt.Sprintf("%s-batch%d-evt%d", baseKey, b, i),
+					"type":    "sms_sent",
+					"subject": customerID,
+					"time":    eventTS(idx % 28),
+					"data": map[string]any{
+						"subscription_id": subscriptionID,
+						"value":           fmt.Sprintf("%d", value),
+					},
 				})
 				idx++
 			}
@@ -450,12 +452,14 @@ func (s *E2ESuite) TestHappyFlow_SMSBilling() {
 		var batch []map[string]any
 		for i := 0; i < 100; i++ {
 			batch = append(batch, map[string]any{
-				"customer_id":     custA.ID,
-				"subscription_id": subA.ID,
-				"metric_key":      "sms_sent",
-				"value":           "1",
-				"timestamp":       eventTS(b),
-				"idempotency_key": fmt.Sprintf("custA-b%d-e%d", b, i),
+				"id":      fmt.Sprintf("custA-b%d-e%d", b, i),
+				"type":    "sms_sent",
+				"subject": custA.ID,
+				"time":    eventTS(b),
+				"data": map[string]any{
+					"subscription_id": subA.ID,
+					"value":           "1",
+				},
 			})
 		}
 		sendBatch(batch)
@@ -467,12 +471,14 @@ func (s *E2ESuite) TestHappyFlow_SMSBilling() {
 		var batch []map[string]any
 		for i := 0; i < size; i++ {
 			batch = append(batch, map[string]any{
-				"customer_id":     custB.ID,
-				"subscription_id": subB.ID,
-				"metric_key":      "sms_sent",
-				"value":           "1",
-				"timestamp":       eventTS(batchIdx * 5),
-				"idempotency_key": fmt.Sprintf("custB-b%d-e%d", batchIdx, i),
+				"id":      fmt.Sprintf("custB-b%d-e%d", batchIdx, i),
+				"type":    "sms_sent",
+				"subject": custB.ID,
+				"time":    eventTS(batchIdx * 5),
+				"data": map[string]any{
+					"subscription_id": subB.ID,
+					"value":           "1",
+				},
 			})
 		}
 		sendBatch(batch)
@@ -483,12 +489,14 @@ func (s *E2ESuite) TestHappyFlow_SMSBilling() {
 		var batch []map[string]any
 		for i := 0; i < 50; i++ {
 			batch = append(batch, map[string]any{
-				"customer_id":     custC.ID,
-				"subscription_id": subC.ID,
-				"metric_key":      "sms_sent",
-				"value":           "1",
-				"timestamp":       eventTS(b * 7),
-				"idempotency_key": fmt.Sprintf("custC-b%d-e%d", b, i),
+				"id":      fmt.Sprintf("custC-b%d-e%d", b, i),
+				"type":    "sms_sent",
+				"subject": custC.ID,
+				"time":    eventTS(b * 7),
+				"data": map[string]any{
+					"subscription_id": subC.ID,
+					"value":           "1",
+				},
 			})
 		}
 		sendBatch(batch)
@@ -691,26 +699,30 @@ func (s *E2ESuite) TestOutcomeBasedBilling() {
 	var resolvedBatch []map[string]any
 	for i := 0; i < 30; i++ {
 		resolvedBatch = append(resolvedBatch, map[string]any{
-			"customer_id":     cust.ID,
-			"subscription_id": sub.ID,
-			"metric_key":      "resolved_tickets",
-			"value":           "1",
-			"timestamp":       day(i % 3), // days 0, 1, 2 — 10 each
-			"idempotency_key": fmt.Sprintf("outcome-resolved-%d", i),
-			"properties":      map[string]any{"outcome_type": "resolved_ticket", "agent_run_id": fmt.Sprintf("run_%d", i), "model": "claude-sonnet-4-6"},
+			"id":      fmt.Sprintf("outcome-resolved-%d", i),
+			"type":    "resolved_tickets",
+			"subject": cust.ID,
+			"time":    day(i % 3), // days 0, 1, 2 — 10 each
+			"data": map[string]any{
+				"subscription_id": sub.ID,
+				"value":           "1",
+				"properties":      map[string]any{"outcome_type": "resolved_ticket", "agent_run_id": fmt.Sprintf("run_%d", i), "model": "claude-sonnet-4-6"},
+			},
 		})
 	}
 
 	var escalatedBatch []map[string]any
 	for i := 0; i < 10; i++ {
 		escalatedBatch = append(escalatedBatch, map[string]any{
-			"customer_id":     cust.ID,
-			"subscription_id": sub.ID,
-			"metric_key":      "resolved_tickets",
-			"value":           "1",
-			"timestamp":       day(0),
-			"idempotency_key": fmt.Sprintf("outcome-escalated-%d", i),
-			"properties":      map[string]any{"outcome_type": "escalated_ticket", "agent_run_id": fmt.Sprintf("esc_%d", i), "model": "claude-sonnet-4-6"},
+			"id":      fmt.Sprintf("outcome-escalated-%d", i),
+			"type":    "resolved_tickets",
+			"subject": cust.ID,
+			"time":    day(0),
+			"data": map[string]any{
+				"subscription_id": sub.ID,
+				"value":           "1",
+				"properties":      map[string]any{"outcome_type": "escalated_ticket", "agent_run_id": fmt.Sprintf("esc_%d", i), "model": "claude-sonnet-4-6"},
+			},
 		})
 	}
 
@@ -869,19 +881,32 @@ func (s *E2ESuite) TestOutcomeBasedBilling() {
 	// ── 8. Idempotent re-ingestion of outcome events ──────────────────────────
 
 	s.Run("outcome_event_idempotency", func() {
-		// Re-send the first resolved event with the same idempotency_key.
+		// Re-send the first resolved event with the same id, through the same
+		// channel (/v1/events/batch) it was originally ingested on. Dedup
+		// identity is (source, id) per ADR-005 — source is the ingest channel,
+		// so a retry through a *different* channel is correctly a new event,
+		// not a duplicate. Real retries replay through the same channel.
 		var resp map[string]any
-		req := s.jsonReq(http.MethodPost, "/v1/events", map[string]any{
-			"customer_id":     cust.ID,
-			"subscription_id": sub.ID,
-			"metric_key":      "resolved_tickets",
-			"value":           "1",
-			"timestamp":       day(0),
-			"idempotency_key": "outcome-resolved-0",
-			"properties":      map[string]any{"outcome_type": "resolved_ticket", "agent_run_id": "run_0", "model": "claude-sonnet-4-6"},
+		req := s.jsonReq(http.MethodPost, "/v1/events/batch", map[string]any{
+			"events": []map[string]any{{
+				"id":      "outcome-resolved-0",
+				"type":    "resolved_tickets",
+				"subject": cust.ID,
+				"time":    day(0),
+				"data": map[string]any{
+					"subscription_id": sub.ID,
+					"value":           "1",
+					"properties":      map[string]any{"outcome_type": "resolved_ticket", "agent_run_id": "run_0", "model": "claude-sonnet-4-6"},
+				},
+			}},
 		})
 		status := s.do(req, &resp)
-		require.Equal(t, http.StatusAccepted, status)
-		assert.Equal(t, true, resp["idempotent"], "duplicate outcome event must be detected and flagged idempotent")
+		require.Equal(t, http.StatusMultiStatus, status)
+		results, ok := resp["results"].([]any)
+		require.True(t, ok, "batch response must include results")
+		require.Len(t, results, 1)
+		item, ok := results[0].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, true, item["idempotent"], "duplicate outcome event must be detected and flagged idempotent")
 	})
 }

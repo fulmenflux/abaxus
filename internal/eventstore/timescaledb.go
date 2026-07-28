@@ -34,11 +34,11 @@ func NewTimescale(db *pgxpool.Pool) *TimescaleStore {
 func (s *TimescaleStore) Ingest(ctx context.Context, evt domain.Event) (bool, error) {
 	tag, err := s.db.Exec(ctx,
 		`INSERT INTO events
-		 (id, customer_id, subscription_id, metric_key, value, timestamp, received_at, properties, idempotency_key)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-		 ON CONFLICT (idempotency_key) DO NOTHING`,
-		evt.EventID, evt.CustomerID, evt.SubscriptionID, evt.MetricKey,
-		evt.Value, evt.Timestamp, evt.ReceivedAt, evt.Properties, evt.IdempotencyKey,
+		 (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at, properties, project_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		 ON CONFLICT (project_id, source, id) DO NOTHING`,
+		evt.Seq, evt.ID, evt.Source, evt.SpecVersion, evt.Type, evt.Subject,
+		evt.Data.SubscriptionID, evt.Data.Value, evt.Time, evt.ReceivedAt, evt.Data.Properties, evt.ProjectID,
 	)
 	if err != nil {
 		return false, err
@@ -60,15 +60,15 @@ func (s *TimescaleStore) UpsertAggregate(ctx context.Context, evt domain.Event, 
 		 SET agg_value   = usage_aggregates.agg_value + EXCLUDED.agg_value,
 		     event_count = usage_aggregates.event_count + 1,
 		     updated_at  = NOW()`,
-		evt.CustomerID, evt.MetricKey, periodStart, periodEnd, evt.Value,
+		evt.Subject, evt.Type, periodStart, periodEnd, evt.Data.Value,
 	)
 	return err
 }
 
-func (s *TimescaleStore) CheckIdempotency(ctx context.Context, keyHash string) (bool, string, error) {
+func (s *TimescaleStore) CheckIdempotency(ctx context.Context, projectID, keyHash string) (bool, string, error) {
 	var eventID string
 	err := s.db.QueryRow(ctx,
-		`SELECT event_id FROM idempotency_keys WHERE key_hash = $1`, keyHash,
+		`SELECT event_id FROM idempotency_keys WHERE project_id = $1 AND key_hash = $2`, projectID, keyHash,
 	).Scan(&eventID)
 	if err == pgx.ErrNoRows {
 		return false, "", nil
@@ -79,10 +79,10 @@ func (s *TimescaleStore) CheckIdempotency(ctx context.Context, keyHash string) (
 	return true, eventID, nil
 }
 
-func (s *TimescaleStore) StoreIdempotencyKey(ctx context.Context, keyHash, eventID string) error {
+func (s *TimescaleStore) StoreIdempotencyKey(ctx context.Context, projectID, keyHash, eventID string) error {
 	_, err := s.db.Exec(ctx,
-		`INSERT INTO idempotency_keys (key_hash, event_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-		keyHash, eventID,
+		`INSERT INTO idempotency_keys (project_id, key_hash, event_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+		projectID, keyHash, eventID,
 	)
 	return err
 }
@@ -106,14 +106,14 @@ func (s *TimescaleStore) InvalidateAggregates(ctx context.Context, customerID, m
 // ListEvents queries the hypertable directly. TimescaleDB's chunk exclusion
 // automatically prunes irrelevant time chunks when timestamp filters are present.
 func (s *TimescaleStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.Event, error) {
-	query := `SELECT id, customer_id, subscription_id, metric_key, value,
-	           timestamp, received_at, properties, idempotency_key
+	query := `SELECT seq, id, source, specversion, type, subject, subscription_id, value,
+	           event_time, received_at, properties
 	          FROM events WHERE 1=1`
 	args := []any{}
 	idx := 1
 
 	if f.CustomerID != "" {
-		query += fmt.Sprintf(` AND customer_id = $%d`, idx)
+		query += fmt.Sprintf(` AND subject = $%d`, idx)
 		args = append(args, f.CustomerID)
 		idx++
 	}
@@ -123,7 +123,7 @@ func (s *TimescaleStore) ListEvents(ctx context.Context, f ListFilter) ([]domain
 		idx++
 	}
 	if f.MetricKey != "" {
-		query += fmt.Sprintf(` AND metric_key = $%d`, idx)
+		query += fmt.Sprintf(` AND type = $%d`, idx)
 		args = append(args, f.MetricKey)
 		idx++
 	}
@@ -138,21 +138,21 @@ func (s *TimescaleStore) ListEvents(ctx context.Context, f ListFilter) ([]domain
 		idx++
 	}
 	if f.TimestampFrom != nil {
-		query += fmt.Sprintf(` AND timestamp >= $%d`, idx)
+		query += fmt.Sprintf(` AND event_time >= $%d`, idx)
 		args = append(args, *f.TimestampFrom)
 		idx++
 	}
 	if f.TimestampTo != nil {
-		query += fmt.Sprintf(` AND timestamp < $%d`, idx)
+		query += fmt.Sprintf(` AND event_time < $%d`, idx)
 		args = append(args, *f.TimestampTo)
 		idx++
 	}
 	if f.Cursor != "" {
-		query += fmt.Sprintf(` AND id > $%d`, idx)
+		query += fmt.Sprintf(` AND seq > $%d`, idx)
 		args = append(args, f.Cursor)
 		idx++
 	}
-	query += fmt.Sprintf(` ORDER BY id ASC LIMIT $%d`, idx)
+	query += fmt.Sprintf(` ORDER BY seq ASC LIMIT $%d`, idx)
 	args = append(args, f.Limit+1)
 
 	rows, err := s.db.Query(ctx, query, args...)
@@ -164,8 +164,8 @@ func (s *TimescaleStore) ListEvents(ctx context.Context, f ListFilter) ([]domain
 	var evts []domain.Event
 	for rows.Next() {
 		var ev domain.Event
-		if err := rows.Scan(&ev.EventID, &ev.CustomerID, &ev.SubscriptionID, &ev.MetricKey,
-			&ev.Value, &ev.Timestamp, &ev.ReceivedAt, &ev.Properties, &ev.IdempotencyKey); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.ID, &ev.Source, &ev.SpecVersion, &ev.Type, &ev.Subject,
+			&ev.Data.SubscriptionID, &ev.Data.Value, &ev.Time, &ev.ReceivedAt, &ev.Data.Properties); err != nil {
 			continue
 		}
 		evts = append(evts, ev)
@@ -179,19 +179,19 @@ func (s *TimescaleStore) ListEvents(ctx context.Context, f ListFilter) ([]domain
 func (s *TimescaleStore) Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error) {
 	bucketExpr := timescaleBucket(f.Granularity)
 	q := fmt.Sprintf(`
-		SELECT time_bucket('%s', timestamp) AS bucket,
-		       COUNT(*)                     AS count,
-		       COALESCE(SUM(value), 0)      AS total_value
+		SELECT time_bucket('%s', event_time) AS bucket,
+		       COUNT(*)                      AS count,
+		       COALESCE(SUM(value), 0)       AS total_value
 		FROM events
-		WHERE timestamp >= $1 AND timestamp < $2
+		WHERE event_time >= $1 AND event_time < $2
 	`, bucketExpr)
 	args := []any{f.From, f.To}
 	if f.CustomerID != "" {
-		q += fmt.Sprintf(` AND customer_id = $%d`, len(args)+1)
+		q += fmt.Sprintf(` AND subject = $%d`, len(args)+1)
 		args = append(args, f.CustomerID)
 	}
 	if f.MetricKey != "" {
-		q += fmt.Sprintf(` AND metric_key = $%d`, len(args)+1)
+		q += fmt.Sprintf(` AND type = $%d`, len(args)+1)
 		args = append(args, f.MetricKey)
 	}
 	if f.OutcomeType != "" {

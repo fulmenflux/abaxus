@@ -83,28 +83,50 @@ type APIKeyCreateResponse struct {
 	RawKey string `json:"raw_key"`
 }
 
-// ── Events ───────────────────────────────────────────────────────────────────
+// ── Events (CloudEvents v1.0 envelope — ADR-005) ─────────────────────────────
 
+// Event is the canonical internal event representation: a CloudEvents v1.0
+// envelope. Core attributes (id, source, specversion, type, subject, time)
+// are top-level; everything billing-specific lives in Data.
+//
+// Seq is a server-generated ULID used purely for internal ordering and
+// cursor pagination. CloudEvents' id is producer-assigned and not guaranteed
+// to sort chronologically, so it cannot serve that role. Seq and ProjectID
+// are not CloudEvents core attributes, but they DO need real json tags (not
+// "-"): Event round-trips through JSON as the internal queue payload between
+// the ingest handler and the pgq worker (see events/service_impl.go and
+// pgq/worker.go), and "-" fields silently zero out across that hop.
 type Event struct {
-	EventID        string          `json:"event_id"`
-	CustomerID     string          `json:"customer_id"`
-	SubscriptionID string          `json:"subscription_id,omitempty"`
-	MetricKey      string          `json:"metric_key"`
-	Value          decimal.Decimal `json:"value"`
-	Timestamp      time.Time       `json:"timestamp"`
-	ReceivedAt     time.Time       `json:"received_at"`
-	Properties     json.RawMessage `json:"properties,omitempty"`
-	IdempotencyKey string          `json:"idempotency_key"`
+	Seq         string    `json:"seq"`
+	ID          string    `json:"id"`
+	Source      string    `json:"source"`
+	SpecVersion string    `json:"specversion"`
+	Type        string    `json:"type"`
+	Subject     string    `json:"subject"`
+	Time        time.Time `json:"time"`
+	ReceivedAt  time.Time `json:"received_at"`
+	ProjectID   string    `json:"project_id"`
+	Data        EventData `json:"data"`
 }
 
-type EventInput struct {
-	CustomerID     string          `json:"customer_id"`
+// EventData is the CloudEvents "data" payload — everything billing-specific
+// that has no dedicated CloudEvents core attribute.
+type EventData struct {
 	SubscriptionID string          `json:"subscription_id,omitempty"`
-	MetricKey      string          `json:"metric_key"`
 	Value          decimal.Decimal `json:"value"`
-	Timestamp      string          `json:"timestamp"`
 	Properties     json.RawMessage `json:"properties,omitempty"`
-	IdempotencyKey string          `json:"idempotency_key"`
+}
+
+// EventInput is the CloudEvents envelope accepted by the ingestion endpoints.
+// Source is intentionally absent: it is never caller-supplied, the server
+// sets it from the ingest channel (REST/batch/backfill/Kafka) per ADR-005.
+type EventInput struct {
+	ID          string    `json:"id"`
+	SpecVersion string    `json:"specversion,omitempty"`
+	Type        string    `json:"type"`
+	Subject     string    `json:"subject"`
+	Time        string    `json:"time,omitempty"`
+	Data        EventData `json:"data"`
 }
 
 type BatchEventInput struct {

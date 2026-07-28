@@ -29,13 +29,18 @@ func NewEventService(repo EventRepository, metrics *observability.Metrics) Event
 	return newEventService(repo, metrics)
 }
 
-func (s *eventService) Ingest(ctx context.Context, input domain.EventInput) (string, bool, error) {
-	evt, apiErr := validateInput(input)
+func (s *eventService) Ingest(ctx context.Context, input domain.EventInput, source string) (string, bool, error) {
+	projectID := middleware.ProjectIDFromContext(ctx)
+	if projectID == "" {
+		projectID = "proj_default"
+	}
+
+	evt, apiErr := validateInput(input, source, projectID)
 	if apiErr != nil {
 		return "", false, apiErr
 	}
 
-	isDup, existingID, err := s.repo.CheckIdempotency(ctx, evt.IdempotencyKey)
+	isDup, existingID, err := s.repo.CheckIdempotency(ctx, projectID, evt.Source, evt.ID)
 	if err != nil {
 		return "", false, &domain.APIError{Code: "INTERNAL_ERROR", Message: "Idempotency check failed"}
 	}
@@ -45,19 +50,19 @@ func (s *eventService) Ingest(ctx context.Context, input domain.EventInput) (str
 	}
 
 	payload, _ := json.Marshal(evt)
-	if err := s.repo.EnqueueEvent(ctx, evt.EventID, payload); err != nil {
+	if err := s.repo.EnqueueEvent(ctx, evt.ID, payload); err != nil {
 		return "", false, &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to enqueue event"}
 	}
 
-	_ = s.repo.StoreIdempotencyKey(ctx, evt.IdempotencyKey, evt.EventID)
-	s.metrics.EventsIngested.WithLabelValues(evt.MetricKey, "accepted").Inc()
-	return evt.EventID, false, nil
+	_ = s.repo.StoreIdempotencyKey(ctx, projectID, evt.Source, evt.ID, evt.ID)
+	s.metrics.EventsIngested.WithLabelValues(evt.Type, "accepted").Inc()
+	return evt.ID, false, nil
 }
 
-func (s *eventService) IngestBatch(ctx context.Context, inputs []domain.EventInput) ([]domain.BatchItemResult, error) {
+func (s *eventService) IngestBatch(ctx context.Context, inputs []domain.EventInput, source string) ([]domain.BatchItemResult, error) {
 	results := make([]domain.BatchItemResult, len(inputs))
 	for i, input := range inputs {
-		eventID, idempotent, err := s.Ingest(ctx, input)
+		eventID, idempotent, err := s.Ingest(ctx, input, source)
 		if err != nil {
 			status := fiber.StatusInternalServerError
 			apiErr, ok := err.(*domain.APIError)
@@ -76,17 +81,22 @@ func (s *eventService) IngestBatch(ctx context.Context, inputs []domain.EventInp
 }
 
 func (s *eventService) Backfill(ctx context.Context, inputs []domain.EventInput) ([]domain.BatchItemResult, error) {
+	projectID := middleware.ProjectIDFromContext(ctx)
+	if projectID == "" {
+		projectID = "proj_default"
+	}
+
 	results := make([]domain.BatchItemResult, len(inputs))
 	periodsToRecompute := make(map[string]bool)
 
 	for i, input := range inputs {
-		evt, apiErr := validateInput(input)
+		evt, apiErr := validateInput(input, SourceBackfill, projectID)
 		if apiErr != nil {
 			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusBadRequest, Error: apiErr}
 			continue
 		}
 
-		isDup, existingID, err := s.repo.CheckIdempotency(ctx, evt.IdempotencyKey)
+		isDup, existingID, err := s.repo.CheckIdempotency(ctx, projectID, evt.Source, evt.ID)
 		if err != nil {
 			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusInternalServerError,
 				Error: &domain.APIError{Code: "INTERNAL_ERROR", Message: "Idempotency check failed"}}
@@ -104,10 +114,10 @@ func (s *eventService) Backfill(ctx context.Context, inputs []domain.EventInput)
 			continue
 		}
 
-		_ = s.repo.StoreIdempotencyKey(ctx, evt.IdempotencyKey, evt.EventID)
-		results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusAccepted, EventID: evt.EventID}
+		_ = s.repo.StoreIdempotencyKey(ctx, projectID, evt.Source, evt.ID, evt.ID)
+		results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusAccepted, EventID: evt.ID}
 		periodsToRecompute[fmt.Sprintf("%s:%s:%s",
-			evt.CustomerID, evt.MetricKey, evt.Timestamp.Format("2006-01"))] = true
+			evt.Subject, evt.Type, evt.Time.Format("2006-01"))] = true
 	}
 
 	for key := range periodsToRecompute {
@@ -132,7 +142,7 @@ func (s *eventService) List(ctx context.Context, f ListFilter) (domain.CursorPag
 	}
 	var nextCursor string
 	if hasMore && len(evts) > 0 {
-		nextCursor = evts[len(evts)-1].EventID
+		nextCursor = evts[len(evts)-1].Seq
 	}
 	if evts == nil {
 		evts = []domain.Event{}
@@ -159,46 +169,57 @@ func (s *eventService) Histogram(ctx context.Context, from, to time.Time, granul
 	return domain.HistogramResponse{Buckets: buckets}, nil
 }
 
-// validateInput parses and validates an EventInput, returning a ready-to-store Event.
-// This is pure business logic with no I/O side effects.
-func validateInput(input domain.EventInput) (*domain.Event, *domain.APIError) {
-	if input.CustomerID == "" {
+// validateInput parses and validates a CloudEvents EventInput envelope,
+// returning a ready-to-store Event. This is pure business logic with no I/O
+// side effects. source is server-assigned by the caller (ADR-005) and
+// projectID comes from the authenticated API key's context.
+func validateInput(input domain.EventInput, source, projectID string) (*domain.Event, *domain.APIError) {
+	if input.Subject == "" {
 		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-			Message: "customer_id is required", Field: "customer_id"}
+			Message: "subject is required", Field: "subject"}
 	}
-	if input.MetricKey == "" {
+	if input.Type == "" {
 		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-			Message: "metric_key is required", Field: "metric_key"}
+			Message: "type is required", Field: "type"}
 	}
-	if input.IdempotencyKey == "" {
+	if input.ID == "" {
 		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-			Message: "idempotency_key is required", Field: "idempotency_key"}
+			Message: "id is required", Field: "id"}
+	}
+
+	specVersion := input.SpecVersion
+	if specVersion == "" {
+		specVersion = "1.0"
+	} else if specVersion != "1.0" {
+		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
+			Message: "specversion must be 1.0", Field: "specversion"}
 	}
 
 	var ts time.Time
-	if input.Timestamp == "" {
+	if input.Time == "" {
 		ts = time.Now().UTC()
 	} else {
 		var err error
-		ts, err = time.Parse(time.RFC3339, input.Timestamp)
+		ts, err = time.Parse(time.RFC3339, input.Time)
 		if err != nil {
-			ts, err = time.Parse(time.RFC3339Nano, input.Timestamp)
+			ts, err = time.Parse(time.RFC3339Nano, input.Time)
 			if err != nil {
 				return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-					Message: "timestamp must be ISO8601", Field: "timestamp"}
+					Message: "time must be ISO8601", Field: "time"}
 			}
 		}
 	}
 
 	return &domain.Event{
-		EventID:        idgen.NewULID(),
-		CustomerID:     input.CustomerID,
-		SubscriptionID: input.SubscriptionID,
-		MetricKey:      input.MetricKey,
-		Value:          input.Value,
-		Timestamp:      ts,
-		ReceivedAt:     time.Now().UTC(),
-		Properties:     input.Properties,
-		IdempotencyKey: input.IdempotencyKey,
+		Seq:         idgen.NewULID(),
+		ID:          input.ID,
+		Source:      source,
+		SpecVersion: specVersion,
+		Type:        input.Type,
+		Subject:     input.Subject,
+		Time:        ts,
+		ReceivedAt:  time.Now().UTC(),
+		ProjectID:   projectID,
+		Data:        input.Data,
 	}, nil
 }

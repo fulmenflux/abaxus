@@ -26,16 +26,17 @@ func (i implSQL) SQL() string   { return sqlFor(i.t) }
 func (i implSQL) IsValid() bool { return i.t.IsValid() }
 
 // Ingest writes one event directly into the events table.
-// Uses ON CONFLICT DO NOTHING for idempotency.
+// Uses ON CONFLICT DO NOTHING for idempotency, scoped to (project_id, source, id)
+// per ADR-003/ADR-005 — CloudEvents' own identity contract.
 // Returns inserted=true only when a new row was written; inserted=false for duplicates.
 func (i implSQL) Ingest(ctx context.Context, event domain.Event) (bool, error) {
 	tag, err := i.db.Exec(ctx,
 		`INSERT INTO events
-		 (id, customer_id, subscription_id, metric_key, value, timestamp, received_at, properties, idempotency_key)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-		 ON CONFLICT (idempotency_key) DO NOTHING`,
-		event.EventID, event.CustomerID, event.SubscriptionID, event.MetricKey,
-		event.Value, event.Timestamp, event.ReceivedAt, event.Properties, event.IdempotencyKey,
+		 (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at, properties, project_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+		 ON CONFLICT (project_id, source, id) DO NOTHING`,
+		event.Seq, event.ID, event.Source, event.SpecVersion, event.Type, event.Subject,
+		event.Data.SubscriptionID, event.Data.Value, event.Time, event.ReceivedAt, event.Data.Properties, event.ProjectID,
 	)
 	if err != nil {
 		return false, err
@@ -56,16 +57,16 @@ func (i implSQL) Aggregate(ctx context.Context, p AggregateParams) (AggregateRes
 	if p.SubscriptionID != "" {
 		query = fmt.Sprintf(
 			`SELECT COALESCE(%s, 0), COUNT(*) FROM events
-			 WHERE customer_id = $1 AND metric_key = $2
-			   AND timestamp >= $3 AND timestamp < $4
+			 WHERE subject = $1 AND type = $2
+			   AND event_time >= $3 AND event_time < $4
 			   AND subscription_id = $5`,
 			expr)
 		args = []any{p.CustomerID, p.MetricKey, p.PeriodStart, p.PeriodEnd, p.SubscriptionID}
 	} else {
 		query = fmt.Sprintf(
 			`SELECT COALESCE(%s, 0), COUNT(*) FROM events
-			 WHERE customer_id = $1 AND metric_key = $2
-			   AND timestamp >= $3 AND timestamp < $4`,
+			 WHERE subject = $1 AND type = $2
+			   AND event_time >= $3 AND event_time < $4`,
 			expr)
 		args = []any{p.CustomerID, p.MetricKey, p.PeriodStart, p.PeriodEnd}
 	}
@@ -89,9 +90,9 @@ func sqlFor(t Type) string {
 	case Min:
 		return "MIN(value)"
 	case Last:
-		return "(SELECT value FROM events e2 WHERE e2.customer_id = events.customer_id" +
-			" AND e2.metric_key = events.metric_key" +
-			" AND e2.timestamp >= events.timestamp ORDER BY e2.timestamp DESC LIMIT 1)"
+		return "(SELECT value FROM events e2 WHERE e2.subject = events.subject" +
+			" AND e2.type = events.type" +
+			" AND e2.event_time >= events.event_time ORDER BY e2.event_time DESC LIMIT 1)"
 	case UniqueCount:
 		return "COUNT(DISTINCT properties->>'user_id')::DECIMAL(20,10)"
 	default:

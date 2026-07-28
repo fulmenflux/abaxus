@@ -25,29 +25,50 @@ INSERT INTO projects (id, name, description, status)
 VALUES ('proj_default', 'Default', 'Auto-created default project', 'active')
 ON CONFLICT (id) DO NOTHING;
 
--- ── Idempotency: deduplicate events within a time window
+-- ── Events + idempotency: migrated to the CloudEvents v1.0 envelope (ADR-005).
+-- Hard cutover (no production data predates this change): the previous
+-- ULID-primary-key / global-idempotency_key schema is dropped and recreated
+-- rather than ALTERed, since the identity model itself changed (caller-
+-- assigned CloudEvents id + source replaces the server-generated id).
+DROP TABLE IF EXISTS events;
+DROP TABLE IF EXISTS idempotency_keys;
+
+-- Fast pre-check table consulted by the ingest handler before enqueueing,
+-- so a duplicate can be reported synchronously without touching the events
+-- table (which is written asynchronously by the pgq worker). Keyed by
+-- project so two projects reusing the same source+id never collide
+-- (ADR-003): key_hash = HashKey(source + "\x1f" + id).
 CREATE TABLE IF NOT EXISTS idempotency_keys (
-    key_hash    TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL DEFAULT 'proj_default',
+    key_hash    TEXT NOT NULL,
     event_id    TEXT NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (project_id, key_hash)
 );
 CREATE INDEX IF NOT EXISTS idx_idemp_created ON idempotency_keys (created_at);
 
--- Core events table
+-- Core events table — a CloudEvents v1.0 envelope.
+-- seq is a server-generated ULID used purely for internal ordering/cursor
+-- pagination; it is never part of the CloudEvents wire contract. id+source
+-- are the caller-assigned CloudEvents identity, unique per project.
 CREATE TABLE IF NOT EXISTS events (
-    id              TEXT PRIMARY KEY,
-    customer_id     TEXT NOT NULL,
+    seq             TEXT PRIMARY KEY,
+    id              TEXT NOT NULL,
+    source          TEXT NOT NULL,
+    specversion     TEXT NOT NULL DEFAULT '1.0',
+    type            TEXT NOT NULL,
+    subject         TEXT NOT NULL,
     subscription_id TEXT,
-    metric_key      TEXT NOT NULL,
     value           DECIMAL(20,10) NOT NULL,
-    timestamp       TIMESTAMPTZ NOT NULL,
+    event_time      TIMESTAMPTZ NOT NULL,
     received_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     properties      JSONB,
-    idempotency_key TEXT NOT NULL UNIQUE
+    project_id      TEXT NOT NULL DEFAULT 'proj_default',
+    UNIQUE (project_id, source, id)
 );
-CREATE INDEX IF NOT EXISTS idx_events_customer_metric ON events (customer_id, metric_key, timestamp);
-CREATE INDEX IF NOT EXISTS idx_events_subscription ON events (subscription_id, metric_key, timestamp);
-CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events (timestamp);
+CREATE INDEX IF NOT EXISTS idx_events_subject_type ON events (subject, type, event_time);
+CREATE INDEX IF NOT EXISTS idx_events_subscription ON events (subscription_id, type, event_time);
+CREATE INDEX IF NOT EXISTS idx_events_time ON events (event_time);
 CREATE INDEX IF NOT EXISTS idx_events_properties_gin ON events USING GIN (properties);
 
 -- Billable metric definitions
@@ -260,12 +281,14 @@ ALTER TABLE invoices             ADD COLUMN IF NOT EXISTS project_id TEXT NOT NU
 ALTER TABLE invoice_events       ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
 ALTER TABLE entitlement_definitions ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
 ALTER TABLE usage_aggregates     ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
-ALTER TABLE events               ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
-ALTER TABLE audit_logs           ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
 ALTER TABLE settings             ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
 
 -- Composite indexes for efficient per-project queries on high-volume tables.
-CREATE INDEX IF NOT EXISTS idx_events_project          ON events (project_id, customer_id, metric_key, timestamp);
+-- events.project_id is declared directly in the CREATE TABLE above (ADR-005 rebuild).
+-- audit_logs.project_id/index are added further down, after audit_logs is created
+-- (this migration previously referenced audit_logs here before its CREATE TABLE
+-- ran, which fails on a fresh database — fixed as part of the ADR-005 migration).
+CREATE INDEX IF NOT EXISTS idx_events_project          ON events (project_id, subject, type, event_time);
 CREATE INDEX IF NOT EXISTS idx_usage_agg_project       ON usage_aggregates (project_id, customer_id, metric_key, period_start);
 CREATE INDEX IF NOT EXISTS idx_customers_project       ON customers (project_id, status);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_project   ON subscriptions (project_id, customer_id);
@@ -273,7 +296,6 @@ CREATE INDEX IF NOT EXISTS idx_invoices_project        ON invoices (project_id, 
 CREATE INDEX IF NOT EXISTS idx_metrics_project         ON metrics (project_id);
 CREATE INDEX IF NOT EXISTS idx_price_plans_project     ON price_plans (project_id, id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_project        ON api_keys (project_id);
-CREATE INDEX IF NOT EXISTS idx_audit_logs_project      ON audit_logs (project_id, created_at);
 
 -- Plan version metadata: scheduling, changelog, and deprecation.
 -- All columns are additive; existing rows simply have NULLs.
@@ -313,6 +335,11 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE INDEX IF NOT EXISTS idx_audit_logs_entity   ON audit_logs (entity_type, entity_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_type     ON audit_logs (event_type, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created  ON audit_logs (created_at);
+
+-- project_id + index for audit_logs, moved here (after CREATE TABLE) from the
+-- project-namespacing block above, which ran before this table existed.
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
+CREATE INDEX IF NOT EXISTS idx_audit_logs_project ON audit_logs (project_id, created_at);
 `
 
 // Run executes all DDL migrations idempotently.

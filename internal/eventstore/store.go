@@ -32,11 +32,13 @@ type EventStore interface {
 	UpsertAggregate(ctx context.Context, evt domain.Event, periodStart, periodEnd time.Time) error
 
 	// CheckIdempotency returns (found, existingEventID, err) for the given
-	// pre-hashed idempotency key.
-	CheckIdempotency(ctx context.Context, keyHash string) (found bool, eventID string, err error)
+	// project and pre-hashed CloudEvents (source, id) pair. Scoping by
+	// projectID keeps dedup identity per-tenant (ADR-003/ADR-005): two
+	// projects may reuse the same source+id without colliding.
+	CheckIdempotency(ctx context.Context, projectID, keyHash string) (found bool, eventID string, err error)
 
-	// StoreIdempotencyKey persists a keyHash → eventID mapping.
-	StoreIdempotencyKey(ctx context.Context, keyHash, eventID string) error
+	// StoreIdempotencyKey persists a (projectID, keyHash) → eventID mapping.
+	StoreIdempotencyKey(ctx context.Context, projectID, keyHash, eventID string) error
 
 	// DeleteExpiredIdempotencyKeys removes keys older than cutoff and returns
 	// the number of rows deleted. Returns 0 without error for backends that

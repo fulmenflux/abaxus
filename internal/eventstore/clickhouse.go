@@ -45,13 +45,20 @@ func NewClickhouse(db *sql.DB, meta EventStore) *ClickhouseStore {
 // Duplicate detection relies on the ReplacingMergeTree engine's eventual
 // deduplication; the idempotency check is done upstream in the repository
 // layer using the companion Postgres store.
+//
+// NOTE (ADR-005 migration): this repo's migrations runner only manages the
+// PostgreSQL/TimescaleDB schema (internal/migrations). Operators running the
+// ClickHouse backend must apply the equivalent DDL change to their ClickHouse
+// events table themselves: rename customer_id/metric_key/timestamp/
+// idempotency_key to subject/type/event_time/id, add source/specversion/seq
+// columns, and add project_id if not already present.
 func (s *ClickhouseStore) Ingest(ctx context.Context, evt domain.Event) (bool, error) {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO events
-		 (id, customer_id, subscription_id, metric_key, value, timestamp, received_at, idempotency_key)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		evt.EventID, evt.CustomerID, evt.SubscriptionID, evt.MetricKey,
-		evt.Value, evt.Timestamp, evt.ReceivedAt, evt.IdempotencyKey,
+		 (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at, properties, project_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		evt.Seq, evt.ID, evt.Source, evt.SpecVersion, evt.Type, evt.Subject,
+		evt.Data.SubscriptionID, evt.Data.Value, evt.Time, evt.ReceivedAt, evt.Data.Properties, evt.ProjectID,
 	)
 	if err != nil {
 		return false, fmt.Errorf("clickhouse ingest: %w", err)
@@ -69,13 +76,13 @@ func (s *ClickhouseStore) UpsertAggregate(ctx context.Context, evt domain.Event,
 }
 
 // CheckIdempotency delegates to the companion meta store.
-func (s *ClickhouseStore) CheckIdempotency(ctx context.Context, keyHash string) (bool, string, error) {
-	return s.meta.CheckIdempotency(ctx, keyHash)
+func (s *ClickhouseStore) CheckIdempotency(ctx context.Context, projectID, keyHash string) (bool, string, error) {
+	return s.meta.CheckIdempotency(ctx, projectID, keyHash)
 }
 
 // StoreIdempotencyKey delegates to the companion meta store.
-func (s *ClickhouseStore) StoreIdempotencyKey(ctx context.Context, keyHash, eventID string) error {
-	return s.meta.StoreIdempotencyKey(ctx, keyHash, eventID)
+func (s *ClickhouseStore) StoreIdempotencyKey(ctx context.Context, projectID, keyHash, eventID string) error {
+	return s.meta.StoreIdempotencyKey(ctx, projectID, keyHash, eventID)
 }
 
 // DeleteExpiredIdempotencyKeys delegates to the companion meta store.
@@ -92,13 +99,13 @@ func (s *ClickhouseStore) InvalidateAggregates(ctx context.Context, customerID, 
 // for full-scan analytics queries; cursor-based pagination is implemented via
 // ORDER BY id ASC with a WHERE id > cursor filter.
 func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.Event, error) {
-	query := `SELECT id, customer_id, subscription_id, metric_key, value,
-	           timestamp, received_at, idempotency_key
+	query := `SELECT seq, id, source, specversion, type, subject, subscription_id, value,
+	           event_time, received_at, properties
 	          FROM events WHERE 1=1`
 	args := []any{}
 
 	if f.CustomerID != "" {
-		query += ` AND customer_id = ?`
+		query += ` AND subject = ?`
 		args = append(args, f.CustomerID)
 	}
 	if f.SubscriptionID != "" {
@@ -106,7 +113,7 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 		args = append(args, f.SubscriptionID)
 	}
 	if f.MetricKey != "" {
-		query += ` AND metric_key = ?`
+		query += ` AND type = ?`
 		args = append(args, f.MetricKey)
 	}
 	if f.OutcomeType != "" {
@@ -118,18 +125,18 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 		args = append(args, f.ProjectID)
 	}
 	if f.TimestampFrom != nil {
-		query += ` AND timestamp >= ?`
+		query += ` AND event_time >= ?`
 		args = append(args, *f.TimestampFrom)
 	}
 	if f.TimestampTo != nil {
-		query += ` AND timestamp < ?`
+		query += ` AND event_time < ?`
 		args = append(args, *f.TimestampTo)
 	}
 	if f.Cursor != "" {
-		query += ` AND id > ?`
+		query += ` AND seq > ?`
 		args = append(args, f.Cursor)
 	}
-	query += ` ORDER BY id ASC LIMIT ?`
+	query += ` ORDER BY seq ASC LIMIT ?`
 	args = append(args, f.Limit+1)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -141,8 +148,8 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 	var evts []domain.Event
 	for rows.Next() {
 		var ev domain.Event
-		if err := rows.Scan(&ev.EventID, &ev.CustomerID, &ev.SubscriptionID, &ev.MetricKey,
-			&ev.Value, &ev.Timestamp, &ev.ReceivedAt, &ev.IdempotencyKey); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.ID, &ev.Source, &ev.SpecVersion, &ev.Type, &ev.Subject,
+			&ev.Data.SubscriptionID, &ev.Data.Value, &ev.Time, &ev.ReceivedAt, &ev.Data.Properties); err != nil {
 			continue
 		}
 		evts = append(evts, ev)
@@ -155,19 +162,19 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error) {
 	bucketFn := clickhouseBucketFn(f.Granularity)
 	q := fmt.Sprintf(`
-		SELECT %s(timestamp)     AS bucket,
+		SELECT %s(event_time)    AS bucket,
 		       count()           AS count,
 		       coalesce(sum(value), 0) AS total_value
 		FROM events
-		WHERE timestamp >= ? AND timestamp < ?
+		WHERE event_time >= ? AND event_time < ?
 	`, bucketFn)
 	args := []any{f.From, f.To}
 	if f.CustomerID != "" {
-		q += ` AND customer_id = ?`
+		q += ` AND subject = ?`
 		args = append(args, f.CustomerID)
 	}
 	if f.MetricKey != "" {
-		q += ` AND metric_key = ?`
+		q += ` AND type = ?`
 		args = append(args, f.MetricKey)
 	}
 	if f.OutcomeType != "" {

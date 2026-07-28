@@ -35,15 +35,15 @@ func (s *PostgresStore) UpsertAggregate(ctx context.Context, evt domain.Event, p
 		 SET agg_value   = usage_aggregates.agg_value + EXCLUDED.agg_value,
 		     event_count = usage_aggregates.event_count + 1,
 		     updated_at  = NOW()`,
-		evt.CustomerID, evt.MetricKey, periodStart, periodEnd, evt.Value,
+		evt.Subject, evt.Type, periodStart, periodEnd, evt.Data.Value,
 	)
 	return err
 }
 
-func (s *PostgresStore) CheckIdempotency(ctx context.Context, keyHash string) (bool, string, error) {
+func (s *PostgresStore) CheckIdempotency(ctx context.Context, projectID, keyHash string) (bool, string, error) {
 	var eventID string
 	err := s.db.QueryRow(ctx,
-		`SELECT event_id FROM idempotency_keys WHERE key_hash = $1`, keyHash,
+		`SELECT event_id FROM idempotency_keys WHERE project_id = $1 AND key_hash = $2`, projectID, keyHash,
 	).Scan(&eventID)
 	if err == pgx.ErrNoRows {
 		return false, "", nil
@@ -54,10 +54,10 @@ func (s *PostgresStore) CheckIdempotency(ctx context.Context, keyHash string) (b
 	return true, eventID, nil
 }
 
-func (s *PostgresStore) StoreIdempotencyKey(ctx context.Context, keyHash, eventID string) error {
+func (s *PostgresStore) StoreIdempotencyKey(ctx context.Context, projectID, keyHash, eventID string) error {
 	_, err := s.db.Exec(ctx,
-		`INSERT INTO idempotency_keys (key_hash, event_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`,
-		keyHash, eventID,
+		`INSERT INTO idempotency_keys (project_id, key_hash, event_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
+		projectID, keyHash, eventID,
 	)
 	return err
 }
@@ -79,14 +79,14 @@ func (s *PostgresStore) InvalidateAggregates(ctx context.Context, customerID, me
 }
 
 func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.Event, error) {
-	query := `SELECT id, customer_id, subscription_id, metric_key, value,
-	           timestamp, received_at, properties, idempotency_key
+	query := `SELECT seq, id, source, specversion, type, subject, subscription_id, value,
+	           event_time, received_at, properties
 	          FROM events WHERE 1=1`
 	args := []any{}
 	idx := 1
 
 	if f.CustomerID != "" {
-		query += fmt.Sprintf(` AND customer_id = $%d`, idx)
+		query += fmt.Sprintf(` AND subject = $%d`, idx)
 		args = append(args, f.CustomerID)
 		idx++
 	}
@@ -96,7 +96,7 @@ func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.
 		idx++
 	}
 	if f.MetricKey != "" {
-		query += fmt.Sprintf(` AND metric_key = $%d`, idx)
+		query += fmt.Sprintf(` AND type = $%d`, idx)
 		args = append(args, f.MetricKey)
 		idx++
 	}
@@ -111,21 +111,21 @@ func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.
 		idx++
 	}
 	if f.TimestampFrom != nil {
-		query += fmt.Sprintf(` AND timestamp >= $%d`, idx)
+		query += fmt.Sprintf(` AND event_time >= $%d`, idx)
 		args = append(args, *f.TimestampFrom)
 		idx++
 	}
 	if f.TimestampTo != nil {
-		query += fmt.Sprintf(` AND timestamp < $%d`, idx)
+		query += fmt.Sprintf(` AND event_time < $%d`, idx)
 		args = append(args, *f.TimestampTo)
 		idx++
 	}
 	if f.Cursor != "" {
-		query += fmt.Sprintf(` AND id > $%d`, idx)
+		query += fmt.Sprintf(` AND seq > $%d`, idx)
 		args = append(args, f.Cursor)
 		idx++
 	}
-	query += fmt.Sprintf(` ORDER BY id ASC LIMIT $%d`, idx)
+	query += fmt.Sprintf(` ORDER BY seq ASC LIMIT $%d`, idx)
 	args = append(args, f.Limit+1)
 
 	rows, err := s.db.Query(ctx, query, args...)
@@ -137,8 +137,8 @@ func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.
 	var evts []domain.Event
 	for rows.Next() {
 		var ev domain.Event
-		if err := rows.Scan(&ev.EventID, &ev.CustomerID, &ev.SubscriptionID, &ev.MetricKey,
-			&ev.Value, &ev.Timestamp, &ev.ReceivedAt, &ev.Properties, &ev.IdempotencyKey); err != nil {
+		if err := rows.Scan(&ev.Seq, &ev.ID, &ev.Source, &ev.SpecVersion, &ev.Type, &ev.Subject,
+			&ev.Data.SubscriptionID, &ev.Data.Value, &ev.Time, &ev.ReceivedAt, &ev.Data.Properties); err != nil {
 			continue
 		}
 		evts = append(evts, ev)
@@ -149,19 +149,19 @@ func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.
 func (s *PostgresStore) Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error) {
 	// Granularity is pre-validated by the service layer — safe to interpolate.
 	q := fmt.Sprintf(`
-		SELECT date_trunc('%s', timestamp) AS bucket,
-		       COUNT(*)                    AS count,
-		       COALESCE(SUM(value), 0)     AS total_value
+		SELECT date_trunc('%s', event_time) AS bucket,
+		       COUNT(*)                     AS count,
+		       COALESCE(SUM(value), 0)      AS total_value
 		FROM events
-		WHERE timestamp >= $1 AND timestamp < $2
+		WHERE event_time >= $1 AND event_time < $2
 	`, f.Granularity)
 	args := []any{f.From, f.To}
 	if f.CustomerID != "" {
-		q += fmt.Sprintf(` AND customer_id = $%d`, len(args)+1)
+		q += fmt.Sprintf(` AND subject = $%d`, len(args)+1)
 		args = append(args, f.CustomerID)
 	}
 	if f.MetricKey != "" {
-		q += fmt.Sprintf(` AND metric_key = $%d`, len(args)+1)
+		q += fmt.Sprintf(` AND type = $%d`, len(args)+1)
 		args = append(args, f.MetricKey)
 	}
 	if f.OutcomeType != "" {

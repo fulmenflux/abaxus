@@ -80,7 +80,7 @@ func (w *IngestSubscriberWorker) handle(ctx context.Context, msg queue.IngestMes
 	)
 
 	for attempt := range ingestMaxRetries + 1 {
-		eventID, idempotent, ingestErr = w.svc.Ingest(ctx, input)
+		eventID, idempotent, ingestErr = w.svc.Ingest(ctx, input, events.SourceKafka)
 		if ingestErr == nil {
 			break
 		}
@@ -90,8 +90,8 @@ func (w *IngestSubscriberWorker) handle(ctx context.Context, msg queue.IngestMes
 		if errors.As(ingestErr, &apiErr) && apiErr.Code == "VALIDATION_ERROR" {
 			w.log.Warn().Err(ingestErr).
 				Str("msg_id", msg.ID).
-				Str("customer_id", input.CustomerID).
-				Str("metric_key", input.MetricKey).
+				Str("subject", input.Subject).
+				Str("type", input.Type).
 				Msg("ingest: validation error — routing to DLQ")
 			return ingestErr
 		}
@@ -113,8 +113,8 @@ func (w *IngestSubscriberWorker) handle(ctx context.Context, msg queue.IngestMes
 	if ingestErr != nil {
 		w.log.Error().Err(ingestErr).
 			Str("msg_id", msg.ID).
-			Str("customer_id", input.CustomerID).
-			Str("metric_key", input.MetricKey).
+			Str("subject", input.Subject).
+			Str("type", input.Type).
 			Int("attempts", ingestMaxRetries+1).
 			Msg("ingest: all retries exhausted — routing to DLQ")
 		return ingestErr
@@ -127,7 +127,7 @@ func (w *IngestSubscriberWorker) handle(ctx context.Context, msg queue.IngestMes
 	} else {
 		w.log.Debug().Str("event_id", eventID).Str("msg_id", msg.ID).
 			Msg("ingest: event accepted")
-		w.metrics.EventsIngested.WithLabelValues(input.MetricKey, "accepted").Inc()
+		w.metrics.EventsIngested.WithLabelValues(input.Type, "accepted").Inc()
 	}
 
 	return nil

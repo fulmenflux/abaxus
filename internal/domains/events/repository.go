@@ -14,10 +14,11 @@ import (
 // (Postgres → TimescaleDB → ClickHouse) requires only a one-line change in
 // main.go — handler and service code are unaffected.
 type EventRepository interface {
-	// CheckIdempotency returns (true, existingID, nil) if the key was seen before.
-	CheckIdempotency(ctx context.Context, key string) (isDup bool, existingID string, err error)
-	// StoreIdempotencyKey persists a key → eventID mapping.
-	StoreIdempotencyKey(ctx context.Context, key, eventID string) error
+	// CheckIdempotency returns (true, existingID, nil) if the (source, id) pair
+	// was seen before within this project.
+	CheckIdempotency(ctx context.Context, projectID, source, id string) (isDup bool, existingID string, err error)
+	// StoreIdempotencyKey persists a (source, id) → eventID mapping for this project.
+	StoreIdempotencyKey(ctx context.Context, projectID, source, id, eventID string) error
 	// EnqueueEvent inserts a validated event payload into the processing queue.
 	EnqueueEvent(ctx context.Context, eventID string, payload []byte) error
 	// IngestEventDirect writes an event directly into the events table (backfill path).

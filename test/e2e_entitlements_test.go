@@ -207,12 +207,14 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 		batch := make([]map[string]any, 35)
 		for i := range batch {
 			batch[i] = map[string]any{
-				"customer_id":     custSingle.ID,
-				"subscription_id": subSingle.ID,
-				"metric_key":      "api_calls",
-				"value":           "1",
-				"timestamp":       eventTS(i),
-				"idempotency_key": fmt.Sprintf("ent-single-e%d", i),
+				"id":      fmt.Sprintf("ent-single-e%d", i),
+				"type":    "api_calls",
+				"subject": custSingle.ID,
+				"time":    eventTS(i),
+				"data": map[string]any{
+					"subscription_id": subSingle.ID,
+					"value":           "1",
+				},
 			}
 		}
 		sendBatch(batch)
@@ -228,12 +230,14 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 				subID = subDualAddon.ID
 			}
 			batch[i] = map[string]any{
-				"customer_id":     custDual.ID,
-				"subscription_id": subID,
-				"metric_key":      "api_calls",
-				"value":           "1",
-				"timestamp":       eventTS(i),
-				"idempotency_key": fmt.Sprintf("ent-dual-e%d", i),
+				"id":      fmt.Sprintf("ent-dual-e%d", i),
+				"type":    "api_calls",
+				"subject": custDual.ID,
+				"time":    eventTS(i),
+				"data": map[string]any{
+					"subscription_id": subID,
+					"value":           "1",
+				},
 			}
 		}
 		sendBatch(batch)
@@ -441,12 +445,14 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 		overBatch := make([]map[string]any, 20)
 		for i := range overBatch {
 			overBatch[i] = map[string]any{
-				"customer_id":     custSingle.ID,
-				"subscription_id": subSingle.ID,
-				"metric_key":      "api_calls",
-				"value":           "1",
-				"timestamp":       eventTS(i + 35), // distinct day offsets
-				"idempotency_key": fmt.Sprintf("ent-single-over-e%d", i),
+				"id":      fmt.Sprintf("ent-single-over-e%d", i),
+				"type":    "api_calls",
+				"subject": custSingle.ID,
+				"time":    eventTS(i + 35), // distinct day offsets
+				"data": map[string]any{
+					"subscription_id": subSingle.ID,
+					"value":           "1",
+				},
 			}
 		}
 		sendBatch(overBatch)

@@ -41,7 +41,7 @@ func (h *Handler) Ingest(c *fiber.Ctx) error {
 	if !apperr.ReadJSON(c, &input) {
 		return nil
 	}
-	eventID, idempotent, err := h.svc.Ingest(c.UserContext(), input)
+	eventID, idempotent, err := h.svc.Ingest(c.UserContext(), input, SourceREST)
 	if err != nil {
 		if apiErr, ok := err.(*domain.APIError); ok {
 			status := fiber.StatusInternalServerError
@@ -75,7 +75,7 @@ func (h *Handler) IngestBatch(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
 			fmt.Sprintf("Batch exceeds max size of %d events", h.maxBatchSize), "events")
 	}
-	results, _ := h.svc.IngestBatch(c.UserContext(), batch.Events)
+	results, _ := h.svc.IngestBatch(c.UserContext(), batch.Events, SourceBatch)
 	return apperr.WriteJSON(c, fiber.StatusMultiStatus, domain.BatchResponse{Results: results})
 }
 

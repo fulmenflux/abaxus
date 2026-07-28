@@ -285,7 +285,7 @@ func (s *KafkaIngestSuite) publish(events ...domain.EventInput) {
 		payload, err := json.Marshal(evt)
 		require.NoError(s.T(), err)
 		msgs[i] = kafkago.Message{
-			Key:   []byte(evt.IdempotencyKey),
+			Key:   []byte(evt.ID),
 			Value: payload,
 		}
 	}
@@ -314,7 +314,7 @@ func (s *KafkaIngestSuite) waitForEvents(customerID string, want int) {
 	for {
 		var count int
 		_ = s.db.QueryRow(s.ctx,
-			`SELECT COUNT(*) FROM events WHERE customer_id = $1`, customerID,
+			`SELECT COUNT(*) FROM events WHERE subject = $1`, customerID,
 		).Scan(&count)
 		if count >= want {
 			return
@@ -408,14 +408,16 @@ func uniqueCustomer(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }
 
-// eventInput builds a minimal valid EventInput.
-func eventInput(customerID, metricKey, idempKey string, value int) domain.EventInput {
+// eventInput builds a minimal valid CloudEvents EventInput.
+func eventInput(customerID, metricKey, id string, value int) domain.EventInput {
 	return domain.EventInput{
-		CustomerID:     customerID,
-		MetricKey:      metricKey,
-		Value:          decimal.NewFromInt(int64(value)),
-		Timestamp:      time.Now().UTC().Format(time.RFC3339),
-		IdempotencyKey: idempKey,
+		ID:      id,
+		Subject: customerID,
+		Type:    metricKey,
+		Time:    time.Now().UTC().Format(time.RFC3339),
+		Data: domain.EventData{
+			Value: decimal.NewFromInt(int64(value)),
+		},
 	}
 }
 
@@ -433,7 +435,7 @@ func (s *KafkaIngestSuite) TestSingleEventIngested() {
 
 	var count int
 	require.NoError(t, s.db.QueryRow(s.ctx,
-		`SELECT COUNT(*) FROM events WHERE customer_id = $1 AND idempotency_key = $2`,
+		`SELECT COUNT(*) FROM events WHERE subject = $1 AND id = $2`,
 		customerID, idempKey,
 	).Scan(&count))
 	assert.Equal(t, 1, count, "exactly one event should be stored")
@@ -455,7 +457,7 @@ func (s *KafkaIngestSuite) TestBatchEventsIngested() {
 
 	var count int
 	require.NoError(t, s.db.QueryRow(s.ctx,
-		`SELECT COUNT(*) FROM events WHERE customer_id = $1`, customerID,
+		`SELECT COUNT(*) FROM events WHERE subject = $1`, customerID,
 	).Scan(&count))
 	assert.Equal(t, total, count, "all %d events should be stored", total)
 }
@@ -477,7 +479,7 @@ func (s *KafkaIngestSuite) TestIdempotencyDeduplication() {
 
 	var count int
 	require.NoError(t, s.db.QueryRow(s.ctx,
-		`SELECT COUNT(*) FROM events WHERE customer_id = $1 AND idempotency_key = $2`,
+		`SELECT COUNT(*) FROM events WHERE subject = $1 AND id = $2`,
 		customerID, idempKey,
 	).Scan(&count))
 	assert.Equal(t, 1, count,
@@ -604,7 +606,7 @@ func (s *KafkaIngestSuite) TestHighVolumeKafkaIngest() {
 
 	var count int
 	require.NoError(t, s.db.QueryRow(s.ctx,
-		`SELECT COUNT(*) FROM events WHERE customer_id = $1`, customerID,
+		`SELECT COUNT(*) FROM events WHERE subject = $1`, customerID,
 	).Scan(&count))
 	assert.Equal(t, eventCount, count,
 		"all %d high-volume events should be stored exactly once", eventCount)
