@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/apperr"
-	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/gofiber/fiber/v2"
@@ -155,28 +154,10 @@ func (h *Handler) Trail(c *fiber.Ctx) error {
 // GenesisHash and reports the first break, if any (ADR-004). Tamper-*evidence*
 // only: external anchoring and RBAC-scoped compliance exports are commercial.
 func (h *Handler) Verify(c *fiber.Ctx) error {
-	items, err := h.repo.ListForVerify(c.UserContext())
+	result, err := Verify(c.UserContext(), h.repo)
 	if err != nil {
 		h.log.Error().Err(err).Msg("verify audit chain")
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
-	}
-
-	result := domain.AuditVerifyResult{Valid: true, ComputedAt: time.Now().UTC()}
-	expectedPrev := audit.GenesisHash
-	for _, a := range items {
-		result.CheckedCount++
-		expectedHash := audit.ComputeChainHash(expectedPrev, audit.ChainInput{
-			ID: a.ID, EventType: a.EventType, EntityType: a.EntityType, EntityID: a.EntityID,
-			Actor: a.Actor, MetadataJSON: a.Metadata, CreatedAt: a.CreatedAt,
-		})
-		if a.PrevHash != expectedPrev || a.Hash != expectedHash {
-			result.Valid = false
-			seq := a.Seq
-			result.BrokenAtSeq = &seq
-			result.BrokenAtID = a.ID
-			break
-		}
-		expectedPrev = a.Hash
 	}
 	return apperr.WriteJSON(c, fiber.StatusOK, result)
 }

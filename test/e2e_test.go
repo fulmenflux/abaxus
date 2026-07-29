@@ -85,12 +85,13 @@ func getMetrics() *observability.Metrics {
 type E2ESuite struct {
 	suite.Suite
 
-	pgContainer testcontainers.Container
-	db          *pgxpool.Pool
-	connStr     string
-	app         *fiber.App
-	ctx         context.Context
-	cancel      context.CancelFunc
+	pgContainer  testcontainers.Container
+	db           *pgxpool.Pool
+	connStr      string
+	app          *fiber.App
+	appContainer *container.App
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 func TestE2E(t *testing.T) {
@@ -170,6 +171,8 @@ func (s *E2ESuite) SetupSuite() {
 		Queue:      queue.NewPostgres(pool),
 		EventStore: eventstore.NewPostgres(pool),
 	}
+
+	s.appContainer = appContainer
 
 	// Start queue worker in the background — processes ingested events.
 	worker := pgq.New(appContainer)

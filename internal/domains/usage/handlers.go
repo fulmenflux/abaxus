@@ -2,27 +2,26 @@ package usage
 
 import (
 	"errors"
-	"fmt"
 	"time"
 
-	"github.com/abaxus/abaxus-api/internal/aggregation"
 	"github.com/abaxus/abaxus-api/internal/apperr"
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
-	"github.com/abaxus/abaxus-api/internal/export"
 	"github.com/abaxus/abaxus-api/internal/httputil"
-	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/abaxus/abaxus-api/internal/webhooks"
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"
-	"github.com/shopspring/decimal"
 )
 
-// Handler serves /v1/usage endpoints.
+// Handler serves /v1/usage endpoints. All business logic lives in the
+// package-level Summary/Compute/Verify/Export functions (service.go) so it
+// can be reused by the Usage Ledger Interface's Core implementation
+// (internal/ledger, ADR-007) — this type only handles HTTP transport
+// concerns (parsing, validation, status codes).
 type Handler struct {
 	repo UsageRepository
 	// db is retained specifically for aggregation.ParseSQL which requires an Executor.
@@ -50,11 +49,8 @@ func (h *Handler) Summary(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", err.Error(), "")
 	}
 
-	aggValue, _, updatedAt, err := h.repo.GetSummary(c.UserContext(), customerID, metricKey, periodStart)
-	if errors.Is(err, pgx.ErrNoRows) {
-		aggValue = decimal.Zero
-		updatedAt = time.Now().UTC()
-	} else if err != nil {
+	aggValue, updatedAt, err := Summary(c.UserContext(), h.repo, customerID, metricKey, periodStart)
+	if err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Aggregation query failed", "")
 	}
@@ -96,57 +92,19 @@ func (h *Handler) Compute(c *fiber.Ctx) error {
 			"period_end must be ISO8601", "period_end")
 	}
 
-	aggType, err := h.repo.GetMetricAggregationType(c.UserContext(), req.MetricKey)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Metric not found", "metric_key")
-	}
+	result, err := Compute(c.UserContext(), h.repo, h.db, req.CustomerID, req.SubscriptionID, req.MetricKey, periodStart, periodEnd)
 	if err != nil {
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
-			"Failed to lookup metric", "")
-	}
-
-	// aggregation.ParseSQL requires an Executor (pgxpool satisfies this interface).
-	agg := aggregation.ParseSQL(aggType, h.db)
-	aggResult, err := agg.Aggregate(c.UserContext(), aggregation.AggregateParams{
-		CustomerID:     req.CustomerID,
-		SubscriptionID: req.SubscriptionID,
-		MetricKey:      req.MetricKey,
-		PeriodStart:    periodStart,
-		PeriodEnd:      periodEnd,
-	})
-	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Metric not found", "metric_key")
+		}
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Computation failed", "")
 	}
-
-	lateCount, _ := h.repo.CountLateEvents(c.UserContext(), req.CustomerID, req.MetricKey, periodStart, periodEnd)
-
-	checksumData := fmt.Sprintf("%s|%s|%s|%s|%s|%d",
-		req.CustomerID, req.MetricKey,
-		periodStart.Format(time.RFC3339), periodEnd.Format(time.RFC3339),
-		aggResult.Value.String(), aggResult.EventCount)
-
-	return apperr.WriteJSON(c, fiber.StatusOK, domain.UsageComputeResult{
-		CustomerID:     req.CustomerID,
-		SubscriptionID: req.SubscriptionID,
-		MetricKey:      req.MetricKey,
-		PeriodStart:    periodStart,
-		PeriodEnd:      periodEnd,
-		Value:          aggResult.Value,
-		EventCount:     aggResult.EventCount,
-		LateEventCount: lateCount,
-		Checksum:       idgen.SHA256Hex([]byte(checksumData)),
-		ComputedAt:     time.Now().UTC(),
-		Meta:           domain.UsageMeta{Consistency: config.ConsistencyExact},
-	})
+	return apperr.WriteJSON(c, fiber.StatusOK, result)
 }
 
-// Verify handles POST /v1/usage/verify (ADR-009) — recomputes the exact
-// aggregate for every materialised usage_aggregates row in the requested
-// window and diffs it against the stored agg_value/event_count. Point-in-time,
-// single-instance only: continuous, cross-platform, dollar-quantified
-// reconciliation with an approved correction workflow is the commercial
-// product, not this endpoint (see README ADR-009).
+// Verify handles POST /v1/usage/verify (ADR-009) — see Verify (service.go)
+// for the recompute-and-diff logic.
 func (h *Handler) Verify(c *fiber.Ctx) error {
 	var req domain.UsageVerifyRequest
 	if !apperr.ReadJSON(c, &req) {
@@ -167,65 +125,16 @@ func (h *Handler) Verify(c *fiber.Ctx) error {
 			"period_end must be ISO8601", "period_end")
 	}
 
-	rows, err := h.repo.ListAggregatesInRange(c.UserContext(), req.CustomerID, req.MetricKey, periodStart, periodEnd)
+	result, err := Verify(c.UserContext(), h.repo, h.db, req.CustomerID, req.MetricKey, periodStart, periodEnd)
 	if err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Failed to list usage aggregates", "")
 	}
-
-	drifted := make([]domain.UsageDriftItem, 0)
-	totalDrift := decimal.Zero
-	for _, row := range rows {
-		agg := aggregation.ParseSQL(row.AggregationType, h.db)
-		result, err := agg.Aggregate(c.UserContext(), aggregation.AggregateParams{
-			CustomerID:  row.CustomerID,
-			MetricKey:   row.MetricKey,
-			PeriodStart: row.PeriodStart,
-			PeriodEnd:   row.PeriodEnd,
-		})
-		if err != nil {
-			// Skip rows we can't recompute rather than failing the whole
-			// check — a single bad row shouldn't hide drift on the rest.
-			continue
-		}
-
-		drift := result.Value.Sub(row.AggValue)
-		if drift.IsZero() && result.EventCount == row.EventCount {
-			continue
-		}
-		totalDrift = totalDrift.Add(drift.Abs())
-		drifted = append(drifted, domain.UsageDriftItem{
-			CustomerID:        row.CustomerID,
-			MetricKey:         row.MetricKey,
-			PeriodStart:       row.PeriodStart,
-			PeriodEnd:         row.PeriodEnd,
-			MaterializedValue: row.AggValue,
-			RecomputedValue:   result.Value,
-			Drift:             drift,
-			MaterializedCount: row.EventCount,
-			RecomputedCount:   result.EventCount,
-		})
-	}
-
-	return apperr.WriteJSON(c, fiber.StatusOK, domain.UsageVerifyResult{
-		PeriodStart:  periodStart,
-		PeriodEnd:    periodEnd,
-		CheckedCount: len(rows),
-		DriftedCount: len(drifted),
-		TotalDrift:   totalDrift,
-		Drifted:      drifted,
-		ComputedAt:   time.Now().UTC(),
-		Meta:         domain.UsageVerifyMeta{Scope: "point_in_time_single_instance"},
-	})
+	return apperr.WriteJSON(c, fiber.StatusOK, result)
 }
 
-// Export handles POST /v1/usage/export (ADR-007's concrete surface, Phase 5):
-// computes materialised usage_aggregates rows for a window and hands them to
-// a pluggable export.Sink. "postgres" bulk-loads into an operator-supplied
-// destination table via COPY; "webhook" delivers through the webhooks
-// domain's signed, retried pipeline as a single "usage.export.completed"
-// event. S3/Parquet and other warehouse sinks are commercial extensions of
-// the same export.Sink interface (see internal/export package doc).
+// Export handles POST /v1/usage/export — see Export (service.go) for the
+// sink-dispatch logic (ADR-007's concrete surface, Phase 5).
 func (h *Handler) Export(c *fiber.Ctx) error {
 	var req domain.UsageExportRequest
 	if !apperr.ReadJSON(c, &req) {
@@ -254,42 +163,13 @@ func (h *Handler) Export(c *fiber.Ctx) error {
 			"destination.dsn and destination.table are required for the postgres sink", "destination")
 	}
 
-	aggRows, err := h.repo.ListAggregatesInRange(c.UserContext(), req.CustomerID, req.MetricKey, periodStart, periodEnd)
+	projectID := middleware.ProjectIDFromContext(c.UserContext())
+	if projectID == "" {
+		projectID = "proj_default"
+	}
+	result, err := Export(c.UserContext(), h.repo, h.webhooks, projectID, req.CustomerID, req.MetricKey, req.Sink, periodStart, periodEnd, req.Destination)
 	if err != nil {
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
-			"Failed to list usage aggregates", "")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error(), "")
 	}
-	rows := make([]export.Row, len(aggRows))
-	for i, r := range aggRows {
-		rows[i] = export.Row{
-			CustomerID: r.CustomerID, MetricKey: r.MetricKey,
-			PeriodStart: r.PeriodStart, PeriodEnd: r.PeriodEnd,
-			Value: r.AggValue, EventCount: r.EventCount,
-		}
-	}
-
-	var sent int
-	switch req.Sink {
-	case "postgres":
-		sink := export.PostgresSink{DSN: req.Destination.DSN, Table: req.Destination.Table}
-		sent, err = sink.Send(c.UserContext(), rows)
-	case "webhook":
-		projectID := middleware.ProjectIDFromContext(c.UserContext())
-		if projectID == "" {
-			projectID = "proj_default"
-		}
-		err = h.webhooks.Publish(c.UserContext(), projectID, "usage.export.completed", map[string]any{
-			"row_count": len(rows), "customer_id": req.CustomerID, "metric_key": req.MetricKey,
-			"period_start": periodStart, "period_end": periodEnd, "rows": rows,
-		})
-		sent = len(rows)
-	}
-	if err != nil {
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
-			fmt.Sprintf("Export to %s sink failed: %s", req.Sink, err.Error()), "")
-	}
-
-	return apperr.WriteJSON(c, fiber.StatusOK, domain.UsageExportResult{
-		Sink: req.Sink, RowCount: sent, Status: "completed",
-	})
+	return apperr.WriteJSON(c, fiber.StatusOK, result)
 }
