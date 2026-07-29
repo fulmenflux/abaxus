@@ -1,0 +1,1886 @@
+openapi: 3.0.3
+info:
+  title: Abaxus Core API
+  version: "1.0.0"
+  description: >
+    Usage-based billing platform: CloudEvents-envelope event ingestion,
+    metered usage aggregation, pricing/invoicing, subscriptions, entitlements,
+    a hash-chained audit ledger, and outbound webhooks. This spec is the
+    source of truth for the Go/TypeScript/Python SDKs (see Makefile's
+    `sdk-gen` target) — keep it in sync with internal/server/server.go and
+    internal/domain/types.go whenever a route or payload shape changes.
+  license:
+    name: Apache-2.0
+
+servers:
+  - url: http://localhost:8080
+    description: Local / self-hosted
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Events
+  - name: Metrics
+  - name: Usage
+  - name: Webhooks
+  - name: AuditLogs
+  - name: PricePlans
+  - name: Subscriptions
+  - name: Pricing
+  - name: APIKeys
+  - name: Customers
+  - name: Invoices
+  - name: Settings
+  - name: Entitlements
+  - name: Projects
+  - name: Health
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200": { description: OK }
+
+  /health/ready:
+    get:
+      tags: [Health]
+      summary: Readiness probe (checks DB connectivity)
+      security: []
+      responses:
+        "200": { description: Ready }
+        "503": { description: Not ready }
+
+  # ── Events (CloudEvents v1.0 envelope, ADR-005) ────────────────────────────
+  /v1/events:
+    post:
+      tags: [Events]
+      summary: Ingest a single event
+      description: Publishable-or-secret key. source is server-assigned ("/ingest/rest").
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventInput" }
+      responses:
+        "202":
+          description: Accepted (or idempotent/quarantined — see status fields in body)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  event_id: { type: string }
+                  idempotent: { type: boolean }
+                  quarantined: { type: boolean }
+        "400": { $ref: "#/components/responses/ValidationError" }
+    get:
+      tags: [Events]
+      summary: List events (secret key only)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: customer_id, in: query, schema: { type: string } }
+        - { name: subscription_id, in: query, schema: { type: string } }
+        - { name: metric_key, in: query, schema: { type: string } }
+        - { name: outcome_type, in: query, schema: { type: string } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/CursorPage"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Event" }
+
+  /v1/events/batch:
+    post:
+      tags: [Events]
+      summary: Ingest a batch of events
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BatchEventInput" }
+      responses:
+        "207":
+          description: Multi-status — per-item result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchResponse" }
+
+  /v1/events/backfill:
+    post:
+      tags: [Events]
+      summary: Backfill historical events (bypasses clock-skew/late-event policy, ADR-002)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BatchEventInput" }
+      responses:
+        "207":
+          description: Multi-status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchResponse" }
+
+  /v1/events/histogram:
+    get:
+      tags: [Events]
+      summary: Time-bucketed event counts and summed values
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: customer_id, in: query, schema: { type: string } }
+        - { name: metric_key, in: query, schema: { type: string } }
+        - { name: outcome_type, in: query, schema: { type: string } }
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: granularity, in: query, schema: { type: string, enum: [day, week, month] } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HistogramResponse" }
+
+  # ── Metrics (ADR-006: kind counter|outcome) ────────────────────────────────
+  /v1/metrics:
+    post:
+      tags: [Metrics]
+      summary: Define a billable metric
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Metric" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Metric" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "409": { description: Metric key already exists }
+    get:
+      tags: [Metrics]
+      summary: List metrics
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: active, in: query, schema: { type: boolean } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/CursorPage"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Metric" }
+
+  /v1/metrics/{key}:
+    patch:
+      tags: [Metrics]
+      summary: Update a metric's display name, filterable props, or ADR-002 policy
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: key, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: { type: string }
+                filterable_properties: { type: array, items: { type: string } }
+                clock_skew_tolerance_seconds: { type: integer }
+                late_event_policy:
+                  type: string
+                  enum: [accept_into_open_period, route_to_next_period, reject, quarantine]
+      responses:
+        "200": { description: Updated }
+    delete:
+      tags: [Metrics]
+      summary: Deactivate (soft-delete) a metric
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: key, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Deactivated }
+        "404": { description: Not found or already inactive }
+
+  # ── Usage ───────────────────────────────────────────────────────────────────
+  /v1/usage/summary:
+    get:
+      tags: [Usage]
+      summary: Pre-aggregated usage (eventual consistency, served from usage_aggregates)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: customer_id, in: query, required: true, schema: { type: string } }
+        - { name: metric_key, in: query, required: true, schema: { type: string } }
+        - { name: period_start, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: period_end, in: query, required: true, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UsageSummary" }
+
+  /v1/usage/compute:
+    post:
+      tags: [Usage]
+      summary: Exact usage aggregation from raw events (strong consistency)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UsageComputeRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UsageComputeResult" }
+
+  /v1/usage/verify:
+    post:
+      tags: [Usage]
+      summary: >
+        Point-in-time drift check: recompute every materialised aggregate in
+        a window and diff against usage_aggregates (ADR-009). OSS scope is
+        single-instance, point-in-time only — continuous cross-platform
+        reconciliation is commercial.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UsageVerifyRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UsageVerifyResult" }
+
+  /v1/usage/export:
+    post:
+      tags: [Usage]
+      summary: >
+        Export usage_aggregates rows to a pluggable sink (ADR-007's concrete
+        surface). OSS ships "postgres" (COPY into an operator-supplied
+        destination table) and "webhook" (delivered via the webhooks
+        pipeline). S3/Parquet sinks are commercial.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UsageExportRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UsageExportResult" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+
+  # ── Webhooks ────────────────────────────────────────────────────────────────
+  /v1/webhooks/subscriptions:
+    post:
+      tags: [Webhooks]
+      summary: Register a webhook subscription
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookSubscriptionInput" }
+      responses:
+        "201":
+          description: Created — secret is returned exactly once
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscriptionCreateResponse" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+    get:
+      tags: [Webhooks]
+      summary: List webhook subscriptions
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/CursorPage"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/WebhookSubscription" }
+
+  /v1/webhooks/subscriptions/{id}:
+    delete:
+      tags: [Webhooks]
+      summary: Delete a webhook subscription
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Deleted }
+        "404": { description: Not found }
+
+  /v1/webhooks/subscriptions/{id}/deliveries:
+    get:
+      tags: [Webhooks]
+      summary: List recent delivery attempts for a subscription (observability)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/CursorPage"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/WebhookDelivery" }
+
+  # ── Audit logs (ADR-004) ────────────────────────────────────────────────────
+  /v1/audit-logs:
+    get:
+      tags: [AuditLogs]
+      summary: Cursor-paginated, filtered audit log listing
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: event_type, in: query, schema: { type: string } }
+        - { name: entity_type, in: query, schema: { type: string } }
+        - { name: entity_id, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuditLog" }
+                  has_more: { type: boolean }
+                  next_cursor: { type: string }
+
+  /v1/audit-logs/export:
+    get:
+      tags: [AuditLogs]
+      summary: Bounded on-demand export, oldest first (capped at 10000 rows; OSS scope)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: event_type, in: query, schema: { type: string } }
+        - { name: entity_type, in: query, schema: { type: string } }
+        - { name: entity_id, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/AuditLog" } }
+                  count: { type: integer }
+                  truncated: { type: boolean }
+
+  /v1/audit-logs/verify:
+    get:
+      tags: [AuditLogs]
+      summary: Recompute the hash chain and report the first break, if any
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditVerifyResult" }
+
+  /v1/audit-logs/entities/{entity_type}/{entity_id}:
+    get:
+      tags: [AuditLogs]
+      summary: Full chronological trail for one entity
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: entity_type, in: path, required: true, schema: { type: string } }
+        - { name: entity_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/AuditLog" } }
+                  has_more: { type: boolean }
+
+  # ── Price plans ─────────────────────────────────────────────────────────────
+  /v1/price-plans:
+    post:
+      tags: [PricePlans]
+      summary: Create a price plan version
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PricePlan" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PricePlan" }
+    get:
+      tags: [PricePlans]
+      summary: List price plans
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/PricePlan" } }
+
+  /v1/price-plans/{id}/versions:
+    get:
+      tags: [PricePlans]
+      summary: List versions of a price plan
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/PricePlan" } }
+
+  /v1/price-plans/{id}/versions/{version}/entitlements:
+    get:
+      tags: [PricePlans]
+      summary: Entitlements attached to a specific plan version
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: version, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/EntitlementDefinition" } }
+
+  /v1/price-plans/{id}/deprecate:
+    post:
+      tags: [PricePlans]
+      summary: Deprecate a plan version (fails if active subscriptions exist unless force=true)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeprecatePlanInput" }
+      responses:
+        "200": { description: Deprecated }
+        "409": { description: Active subscriptions exist; retry with force=true }
+
+  # ── Subscriptions ───────────────────────────────────────────────────────────
+  /v1/subscriptions:
+    post:
+      tags: [Subscriptions]
+      summary: Create a subscription
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+    get:
+      tags: [Subscriptions]
+      summary: List subscriptions
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: customer_id, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Subscription" } }
+
+  /v1/subscriptions/{id}:
+    patch:
+      tags: [Subscriptions]
+      summary: Update a subscription
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionPatch" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+
+  /v1/subscriptions/{id}/amendments:
+    post:
+      tags: [Subscriptions]
+      summary: Schedule a lifecycle amendment (plan_change, override_update, pause, resume, cancel)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AmendmentInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionAmendment" }
+    get:
+      tags: [Subscriptions]
+      summary: List amendments for a subscription
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/SubscriptionAmendment" } }
+
+  /v1/subscriptions/{id}/amendments/{amendment_id}:
+    delete:
+      tags: [Subscriptions]
+      summary: Cancel a scheduled amendment
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: amendment_id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Cancelled }
+
+  # ── Pricing ─────────────────────────────────────────────────────────────────
+  /v1/pricing/calculate:
+    post:
+      tags: [Pricing]
+      summary: Compute a billing calculation for a customer/subscription/period
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CalculateRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CalculationResult" }
+
+  /v1/pricing/preview:
+    post:
+      tags: [Pricing]
+      summary: Preview pricing for hypothetical usage against a plan (no persistence)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PreviewRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CalculationResult" }
+
+  # ── API keys ────────────────────────────────────────────────────────────────
+  /v1/api-keys:
+    post:
+      tags: [APIKeys]
+      summary: Create an API key (publishable or secret)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/APIKeyCreateInput" }
+      responses:
+        "201":
+          description: Created — raw_key is returned exactly once
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIKeyCreateResponse" }
+    get:
+      tags: [APIKeys]
+      summary: List API keys (prefix only, never the raw key)
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/APIKey" } }
+
+  # ── Customers ───────────────────────────────────────────────────────────────
+  /v1/customers:
+    post:
+      tags: [Customers]
+      summary: Create a customer
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CustomerInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Customer" }
+    get:
+      tags: [Customers]
+      summary: List customers
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 50 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomerListResponse" }
+
+  /v1/customers/{id}:
+    get:
+      tags: [Customers]
+      summary: Get a customer (with payment method, if any)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomerDetail" }
+    patch:
+      tags: [Customers]
+      summary: Update a customer
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CustomerPatch" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Customer" }
+    delete:
+      tags: [Customers]
+      summary: Archive a customer
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Archived }
+
+  /v1/customers/{id}/payment-methods:
+    post:
+      tags: [Customers]
+      summary: Attach/replace a customer's default payment method (provider token, never raw card data)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PaymentMethodInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaymentMethod" }
+
+  /v1/customers/{id}/logo:
+    put:
+      tags: [Customers]
+      summary: Upload a customer logo
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          image/png: { schema: { type: string, format: binary } }
+          image/jpeg: { schema: { type: string, format: binary } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomerLogoResponse" }
+    delete:
+      tags: [Customers]
+      summary: Remove a customer logo
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Removed }
+
+  /customers/{id}/logo:
+    get:
+      tags: [Customers]
+      summary: Serve a customer's logo image (public, unauthenticated)
+      security: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Image bytes
+          content:
+            image/png: { schema: { type: string, format: binary } }
+        "404": { description: No logo set }
+
+  # ── Invoices ────────────────────────────────────────────────────────────────
+  /v1/invoices:
+    post:
+      tags: [Invoices]
+      summary: Create an invoice for one or more subscriptions
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/InvoiceInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Invoice" }
+    get:
+      tags: [Invoices]
+      summary: List invoices
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: customer_id, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Invoice" } }
+
+  /v1/invoices/bulk:
+    post:
+      tags: [Invoices]
+      summary: Auto-generate invoices for every eligible customer as of a cutoff date
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BulkInvoiceInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BulkInvoiceResult" }
+
+  /v1/invoices/{id}:
+    get:
+      tags: [Invoices]
+      summary: Get an invoice
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Invoice" }
+
+  /v1/invoices/{id}/events:
+    get:
+      tags: [Invoices]
+      summary: Invoice lifecycle event log (issued, email_sent, payment_charged, ...)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/InvoiceEvent" } }
+
+  /v1/invoices/{id}/send-email:
+    post:
+      tags: [Invoices]
+      summary: Send the invoice by email
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Sent }
+
+  /v1/invoices/{id}/email-viewed:
+    post:
+      tags: [Invoices]
+      summary: Record that the invoice email was viewed (webhook target for email providers)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Recorded }
+
+  /v1/invoices/{id}/charge:
+    post:
+      tags: [Invoices]
+      summary: Charge the invoice against the customer's default payment method
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Charged }
+        "402": { description: Payment failed }
+
+  /v1/invoices/{id}/archive:
+    post:
+      tags: [Invoices]
+      summary: Archive (void) an invoice
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Archived }
+
+  # ── Settings ────────────────────────────────────────────────────────────────
+  /v1/settings:
+    get:
+      tags: [Settings]
+      summary: List all settings pages
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/SettingsRow" } }
+
+  /v1/settings/{section}/{page}:
+    get:
+      tags: [Settings]
+      summary: Get one settings page
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: section, in: path, required: true, schema: { type: string } }
+        - { name: page, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SettingsRow" }
+    put:
+      tags: [Settings]
+      summary: Upsert one settings page
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: section, in: path, required: true, schema: { type: string } }
+        - { name: page, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SettingsUpsertInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SettingsRow" }
+
+  # ── Entitlements ────────────────────────────────────────────────────────────
+  /v1/entitlements:
+    get:
+      tags: [Entitlements]
+      summary: Resolve a customer's full entitlement set (merged across all active subscriptions)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: customer_id, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EntitlementsResponse" }
+
+  /v1/entitlements/check:
+    get:
+      tags: [Entitlements]
+      summary: Check one feature entitlement for a customer
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: customer_id, in: query, required: true, schema: { type: string } }
+        - { name: feature_key, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EntitlementCheckResponse" }
+
+  # ── Projects ────────────────────────────────────────────────────────────────
+  /v1/projects:
+    post:
+      tags: [Projects]
+      summary: Create a project (logical namespace; master key only)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProjectInput" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Project" }
+    get:
+      tags: [Projects]
+      summary: List projects
+      security: [{ bearerAuth: [] }]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/Project" } }
+
+  /v1/projects/{id}:
+    get:
+      tags: [Projects]
+      summary: Get a project
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Project" }
+    patch:
+      tags: [Projects]
+      summary: Update a project
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProjectPatch" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Project" }
+    delete:
+      tags: [Projects]
+      summary: Archive a project
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Archived }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >
+        API key as a Bearer token. Publishable keys (mbp_pub_...) may only
+        call unauthenticated-tier endpoints (event ingestion); secret keys
+        (mbp_sec_...) or the master key are required for every other route.
+
+  responses:
+    ValidationError:
+      description: Validation error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/APIErrorResponse" }
+
+  schemas:
+    APIError:
+      type: object
+      properties:
+        code: { type: string }
+        message: { type: string }
+        field: { type: string }
+        request_id: { type: string }
+        documentation_url: { type: string }
+      required: [code, message]
+
+    APIErrorResponse:
+      type: object
+      properties:
+        error: { $ref: "#/components/schemas/APIError" }
+
+    CursorPage:
+      type: object
+      properties:
+        has_more: { type: boolean }
+        next_cursor: { type: string }
+
+    # ── Events ──
+    EventData:
+      type: object
+      properties:
+        subscription_id: { type: string }
+        value: { type: string, description: "decimal, as a string" }
+        properties:
+          type: object
+          additionalProperties: true
+          description: >
+            Free-form for kind="counter" metrics. For kind="outcome" metrics
+            this must satisfy OutcomePayload (outcome_type required).
+      required: [value]
+
+    OutcomePayload:
+      type: object
+      properties:
+        outcome_type: { type: string }
+        agent_run_id: { type: string }
+        model: { type: string }
+      required: [outcome_type]
+
+    EventInput:
+      type: object
+      description: CloudEvents v1.0 envelope. source is never caller-supplied.
+      properties:
+        id: { type: string, description: "Caller-assigned; unique per (source, id) within a project" }
+        specversion: { type: string, default: "1.0" }
+        type: { type: string, description: "The metric key" }
+        subject: { type: string, description: "The customer_id" }
+        time: { type: string, format: date-time }
+        data: { $ref: "#/components/schemas/EventData" }
+      required: [id, type, subject, data]
+
+    Event:
+      allOf:
+        - $ref: "#/components/schemas/EventInput"
+        - type: object
+          properties:
+            seq: { type: string }
+            source: { type: string }
+            received_at: { type: string, format: date-time }
+            project_id: { type: string }
+            aggregation_period_override: { type: string, format: date-time, nullable: true }
+
+    BatchEventInput:
+      type: object
+      properties:
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/EventInput" }
+      required: [events]
+
+    BatchItemResult:
+      type: object
+      properties:
+        index: { type: integer }
+        status: { type: integer }
+        event_id: { type: string }
+        idempotent: { type: boolean }
+        quarantined: { type: boolean }
+        error: { $ref: "#/components/schemas/APIError" }
+
+    BatchResponse:
+      type: object
+      properties:
+        results:
+          type: array
+          items: { $ref: "#/components/schemas/BatchItemResult" }
+
+    HistogramBucket:
+      type: object
+      properties:
+        date: { type: string }
+        count: { type: integer }
+        total_value: { type: string }
+
+    HistogramResponse:
+      type: object
+      properties:
+        buckets:
+          type: array
+          items: { $ref: "#/components/schemas/HistogramBucket" }
+
+    # ── Metrics ──
+    Metric:
+      type: object
+      properties:
+        key: { type: string }
+        display_name: { type: string }
+        aggregation_type:
+          type: string
+          enum: [sum, count, max, min, last, unique_count, percentile]
+        value_type: { type: string, default: decimal }
+        filterable_properties: { type: array, items: { type: string } }
+        active: { type: boolean }
+        created_at: { type: string, format: date-time }
+        clock_skew_tolerance_seconds: { type: integer, description: "ADR-002; default 300" }
+        late_event_policy:
+          type: string
+          enum: [accept_into_open_period, route_to_next_period, reject, quarantine]
+        kind:
+          type: string
+          enum: [counter, outcome]
+          default: counter
+          description: "ADR-006. outcome metrics require aggregation_type count or unique_count."
+      required: [key, aggregation_type]
+
+    # ── Usage ──
+    UsageMeta:
+      type: object
+      properties:
+        consistency: { type: string, enum: [eventual, exact] }
+        lag_seconds: { type: integer }
+
+    UsageSummary:
+      type: object
+      properties:
+        customer_id: { type: string }
+        metric_key: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        value: { type: string }
+        meta: { $ref: "#/components/schemas/UsageMeta" }
+
+    UsageComputeRequest:
+      type: object
+      properties:
+        customer_id: { type: string }
+        subscription_id: { type: string }
+        metric_key: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        idempotency_key: { type: string }
+      required: [customer_id, metric_key, period_start, period_end, idempotency_key]
+
+    UsageComputeResult:
+      type: object
+      properties:
+        customer_id: { type: string }
+        subscription_id: { type: string }
+        metric_key: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        value: { type: string }
+        event_count: { type: integer }
+        late_event_count: { type: integer }
+        checksum: { type: string }
+        computed_at: { type: string, format: date-time }
+        meta: { $ref: "#/components/schemas/UsageMeta" }
+
+    UsageVerifyRequest:
+      type: object
+      properties:
+        customer_id: { type: string }
+        metric_key: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+      required: [period_start, period_end]
+
+    UsageDriftItem:
+      type: object
+      properties:
+        customer_id: { type: string }
+        metric_key: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        materialized_value: { type: string }
+        recomputed_value: { type: string }
+        drift: { type: string }
+        materialized_event_count: { type: integer }
+        recomputed_event_count: { type: integer }
+
+    UsageVerifyResult:
+      type: object
+      properties:
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        checked_count: { type: integer }
+        drifted_count: { type: integer }
+        total_drift: { type: string }
+        drifted:
+          type: array
+          items: { $ref: "#/components/schemas/UsageDriftItem" }
+        computed_at: { type: string, format: date-time }
+        meta:
+          type: object
+          properties:
+            scope: { type: string, enum: [point_in_time_single_instance] }
+
+    ExportDestination:
+      type: object
+      description: Required when sink="postgres".
+      properties:
+        dsn: { type: string }
+        table: { type: string }
+
+    UsageExportRequest:
+      type: object
+      properties:
+        customer_id: { type: string }
+        metric_key: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        sink: { type: string, enum: [postgres, webhook] }
+        destination: { $ref: "#/components/schemas/ExportDestination" }
+      required: [period_start, period_end, sink]
+
+    UsageExportResult:
+      type: object
+      properties:
+        sink: { type: string }
+        row_count: { type: integer }
+        status: { type: string }
+
+    # ── Webhooks ──
+    WebhookSubscription:
+      type: object
+      properties:
+        id: { type: string }
+        url: { type: string, format: uri }
+        event_types:
+          type: array
+          items: { type: string }
+          description: 'Matched against published event_type; "*" subscribes to everything.'
+        active: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    WebhookSubscriptionInput:
+      type: object
+      properties:
+        url: { type: string, format: uri }
+        event_types: { type: array, items: { type: string } }
+      required: [url, event_types]
+
+    WebhookSubscriptionCreateResponse:
+      allOf:
+        - $ref: "#/components/schemas/WebhookSubscription"
+        - type: object
+          properties:
+            secret:
+              type: string
+              description: >
+                HMAC-SHA256 signing secret, returned exactly once. Verify
+                deliveries via the X-Abaxus-Signature header:
+                "sha256=" + hex(hmac_sha256(secret, raw_body)).
+
+    WebhookDelivery:
+      type: object
+      properties:
+        id: { type: integer }
+        subscription_id: { type: string }
+        event_type: { type: string }
+        status: { type: string, enum: [pending, processing, delivered, dead_letter] }
+        attempt_count: { type: integer }
+        max_attempts: { type: integer, default: 8 }
+        last_error: { type: string }
+        created_at: { type: string, format: date-time }
+        delivered_at: { type: string, format: date-time, nullable: true }
+
+    # ── Audit logs ──
+    AuditLog:
+      type: object
+      properties:
+        seq: { type: integer }
+        id: { type: string }
+        event_type: { type: string }
+        entity_type: { type: string }
+        entity_id: { type: string }
+        actor: { type: string }
+        metadata: { type: object, additionalProperties: true }
+        created_at: { type: string, format: date-time }
+        prev_hash: { type: string }
+        hash: { type: string }
+
+    AuditVerifyResult:
+      type: object
+      properties:
+        checked_count: { type: integer }
+        valid: { type: boolean }
+        broken_at_seq: { type: integer, nullable: true }
+        broken_at_id: { type: string }
+        computed_at: { type: string, format: date-time }
+
+    # ── Price plans / pricing ──
+    Tier:
+      type: object
+      properties:
+        up_to: { type: integer, nullable: true, description: "null = infinity" }
+        unit_amount: { type: string }
+        flat_amount: { type: string }
+
+    Charge:
+      type: object
+      properties:
+        key: { type: string }
+        metric_key: { type: string }
+        model: { type: string, enum: [per_unit, tiered, volume, package, flat_fee] }
+        properties:
+          type: object
+          additionalProperties: true
+          description: Shape depends on model (PerUnitProps/TieredProps/VolumeProps/PackageProps/FlatFeeProps).
+
+    EntitlementInput:
+      type: object
+      properties:
+        feature_key: { type: string }
+        display_name: { type: string }
+        type: { type: string, enum: [boolean, limit, custom] }
+        value: { type: object, additionalProperties: true }
+        metric_key: { type: string }
+
+    PricePlan:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        version: { type: string }
+        currency: { type: string, default: USD }
+        charges:
+          type: array
+          items: { $ref: "#/components/schemas/Charge" }
+        entitlements:
+          type: array
+          items: { $ref: "#/components/schemas/EntitlementInput" }
+        effective_from: { type: string, format: date-time, nullable: true }
+        changelog: { type: string }
+        deprecated_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+      required: [id, name, version, currency, charges]
+
+    DeprecatePlanInput:
+      type: object
+      properties:
+        version: { type: string }
+        force: { type: boolean }
+      required: [version]
+
+    EntitlementDefinition:
+      type: object
+      properties:
+        id: { type: string }
+        plan_id: { type: string }
+        plan_version: { type: string }
+        feature_key: { type: string }
+        display_name: { type: string }
+        type: { type: string }
+        value: { type: object, additionalProperties: true }
+        metric_key: { type: string }
+        created_at: { type: string, format: date-time }
+
+    ResolvedEntitlement:
+      type: object
+      properties:
+        feature_key: { type: string }
+        display_name: { type: string }
+        type: { type: string }
+        granted: { type: boolean }
+        value: { type: object, additionalProperties: true }
+        metric_key: { type: string }
+        current_usage: { type: number, nullable: true }
+        remaining: { type: number, nullable: true }
+        exceeded: { type: boolean }
+
+    EntitlementsResponse:
+      type: object
+      properties:
+        customer_id: { type: string }
+        resolved_at: { type: string, format: date-time }
+        sources: { type: array, items: { type: string } }
+        entitlements:
+          type: array
+          items: { $ref: "#/components/schemas/ResolvedEntitlement" }
+
+    EntitlementCheckResponse:
+      type: object
+      properties:
+        customer_id: { type: string }
+        feature_key: { type: string }
+        granted: { type: boolean }
+        type: { type: string }
+        value: { type: object, additionalProperties: true }
+        metric_key: { type: string }
+        current_usage: { type: number, nullable: true }
+        remaining: { type: number, nullable: true }
+        exceeded: { type: boolean }
+
+    # ── Subscriptions ──
+    Subscription:
+      type: object
+      properties:
+        id: { type: string }
+        customer_id: { type: string }
+        plan_id: { type: string }
+        plan_version: { type: string }
+        start_date: { type: string, format: date-time }
+        end_date: { type: string, format: date-time, nullable: true }
+        overrides: { type: object, additionalProperties: true }
+        billing_anchor: { type: integer }
+        status: { type: string }
+        created_at: { type: string, format: date-time }
+
+    SubscriptionInput:
+      type: object
+      properties:
+        customer_id: { type: string }
+        plan_id: { type: string }
+        plan_version: { type: string }
+        start_date: { type: string, format: date-time }
+        end_date: { type: string, format: date-time }
+        overrides: { type: object, additionalProperties: true }
+        billing_anchor: { type: integer }
+      required: [customer_id, plan_id, start_date]
+
+    SubscriptionPatch:
+      type: object
+      properties:
+        customer_id: { type: string }
+        plan_id: { type: string }
+        plan_version: { type: string }
+        start_date: { type: string, format: date-time }
+        status: { type: string }
+
+    SubscriptionAmendment:
+      type: object
+      properties:
+        id: { type: string }
+        subscription_id: { type: string }
+        type: { type: string, enum: [plan_change, override_update, pause, resume, cancel] }
+        status: { type: string, enum: [scheduled, applied, cancelled] }
+        effective_at: { type: string, format: date-time }
+        apply_at_period_end: { type: boolean }
+        payload: { type: object, additionalProperties: true }
+        applied_at: { type: string, format: date-time, nullable: true }
+        cancelled_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    AmendmentInput:
+      type: object
+      properties:
+        type: { type: string, enum: [plan_change, override_update, pause, resume, cancel] }
+        effective_at: { type: string, format: date-time }
+        apply_at_period_end: { type: boolean }
+        new_plan_id: { type: string }
+        new_plan_version: { type: string }
+        overrides: { type: object, additionalProperties: true }
+      required: [type]
+
+    # ── Pricing calc ──
+    CalculateRequest:
+      type: object
+      properties:
+        customer_id: { type: string }
+        subscription_id: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        idempotency_key: { type: string }
+      required: [customer_id, subscription_id, period_start, period_end, idempotency_key]
+
+    TierBreakdown:
+      type: object
+      properties:
+        up_to: { type: integer, nullable: true }
+        quantity: { type: string }
+        unit_amount: { type: string }
+        amount: { type: string }
+
+    LineItem:
+      type: object
+      properties:
+        charge_key: { type: string }
+        metric_key: { type: string }
+        model: { type: string }
+        quantity: { type: string }
+        unit_amount: { type: string }
+        amount: { type: string }
+        tiers:
+          type: array
+          items: { $ref: "#/components/schemas/TierBreakdown" }
+
+    CalculationResult:
+      type: object
+      properties:
+        calculation_id: { type: string }
+        customer_id: { type: string }
+        subscription_id: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        currency: { type: string }
+        total_amount: { type: string }
+        line_items:
+          type: array
+          items: { $ref: "#/components/schemas/LineItem" }
+        checksum: { type: string }
+        computed_at: { type: string, format: date-time }
+
+    PreviewRequest:
+      type: object
+      properties:
+        plan_id: { type: string }
+        plan_version: { type: string }
+        usage:
+          type: array
+          items:
+            type: object
+            properties:
+              metric_key: { type: string }
+              value: { type: string }
+      required: [plan_id, usage]
+
+    # ── API keys ──
+    APIKey:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        prefix: { type: string }
+        key_type: { type: string, enum: [publishable, secret] }
+        project_id: { type: string }
+        created_at: { type: string, format: date-time }
+        active: { type: boolean }
+
+    APIKeyCreateInput:
+      type: object
+      properties:
+        name: { type: string }
+        key_type: { type: string, enum: [publishable, secret] }
+      required: [name, key_type]
+
+    APIKeyCreateResponse:
+      allOf:
+        - $ref: "#/components/schemas/APIKey"
+        - type: object
+          properties:
+            raw_key: { type: string, description: "Returned exactly once." }
+
+    # ── Customers ──
+    Customer:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        logo_url: { type: string, nullable: true }
+        billing_provider: { type: string }
+        status: { type: string }
+        subscription_count: { type: integer }
+        total_revenue_cents: { type: integer }
+        currency: { type: string }
+        metadata: { type: object, additionalProperties: { type: string } }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    CustomerDetail:
+      allOf:
+        - $ref: "#/components/schemas/Customer"
+        - type: object
+          properties:
+            payment_method: { $ref: "#/components/schemas/PaymentMethod" }
+
+    CustomerInput:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        billing_provider: { type: string }
+        metadata: { type: object, additionalProperties: { type: string } }
+        payment_method: { $ref: "#/components/schemas/PaymentMethodInput" }
+      required: [name]
+
+    CustomerPatch:
+      type: object
+      properties:
+        name: { type: string }
+        billing_provider: { type: string }
+        status: { type: string }
+        metadata: { type: object, additionalProperties: { type: string } }
+
+    CursorPagination:
+      type: object
+      properties:
+        next_cursor: { type: string, nullable: true }
+        has_more: { type: boolean }
+        limit: { type: integer }
+
+    CustomerListMeta:
+      type: object
+      properties:
+        total: { type: integer }
+        active_count: { type: integer }
+
+    CustomerListResponse:
+      type: object
+      properties:
+        customers:
+          type: array
+          items: { $ref: "#/components/schemas/Customer" }
+        pagination: { $ref: "#/components/schemas/CursorPagination" }
+        meta: { $ref: "#/components/schemas/CustomerListMeta" }
+
+    CustomerLogoResponse:
+      type: object
+      properties:
+        logo_url: { type: string }
+
+    PaymentMethod:
+      type: object
+      description: API-safe view — encrypted provider tokens are never included.
+      properties:
+        id: { type: string }
+        customer_id: { type: string }
+        provider: { type: string }
+        type: { type: string }
+        display_brand: { type: string }
+        display_last4: { type: string }
+        display_exp_month: { type: integer }
+        display_exp_year: { type: integer }
+        is_default: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    PaymentMethodInput:
+      type: object
+      description: Provider-issued token (e.g. Stripe pm_xxx) — never raw card data.
+      properties:
+        provider: { type: string }
+        provider_customer_id: { type: string }
+        provider_payment_method: { type: string }
+        type: { type: string }
+        display_brand: { type: string }
+        display_last4: { type: string }
+        display_exp_month: { type: integer }
+        display_exp_year: { type: integer }
+        is_default: { type: boolean }
+      required: [provider, provider_payment_method, type]
+
+    # ── Invoices ──
+    InvoiceSubscriptionBilling:
+      type: object
+      properties:
+        subscription_id: { type: string }
+        calculation_id: { type: string }
+        amount: { type: string }
+        line_items:
+          type: array
+          items: { $ref: "#/components/schemas/LineItem" }
+
+    Invoice:
+      type: object
+      properties:
+        id: { type: string }
+        customer_id: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        currency: { type: string }
+        total_amount: { type: string }
+        status: { type: string, enum: [issued, void] }
+        source: { type: string, enum: [manual, auto] }
+        billings:
+          type: array
+          items: { $ref: "#/components/schemas/InvoiceSubscriptionBilling" }
+        created_at: { type: string, format: date-time }
+
+    InvoiceInput:
+      type: object
+      properties:
+        customer_id: { type: string }
+        subscription_ids: { type: array, items: { type: string } }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        cutoff_date: { type: string, format: date-time }
+        idempotency_key: { type: string }
+      required: [customer_id, subscription_ids]
+
+    InvoiceEvent:
+      type: object
+      properties:
+        id: { type: string }
+        invoice_id: { type: string }
+        type: { type: string, enum: [issued, email_sent, email_viewed, payment_charged, payment_failed] }
+        actor: { type: string, enum: [system, user, worker] }
+        metadata: { type: object, additionalProperties: true }
+        created_at: { type: string, format: date-time }
+
+    BulkInvoiceInput:
+      type: object
+      properties:
+        cutoff_date: { type: string, format: date-time }
+      required: [cutoff_date]
+
+    BulkInvoiceError:
+      type: object
+      properties:
+        customer_id: { type: string }
+        error: { type: string }
+
+    BulkInvoiceResult:
+      type: object
+      properties:
+        created: { type: integer }
+        skipped_zero: { type: integer }
+        skipped_existing: { type: integer }
+        errors:
+          type: array
+          items: { $ref: "#/components/schemas/BulkInvoiceError" }
+        invoices:
+          type: array
+          items: { $ref: "#/components/schemas/Invoice" }
+
+    # ── Settings ──
+    SettingsRow:
+      type: object
+      properties:
+        section_name: { type: string }
+        section_order: { type: integer }
+        page_name: { type: string }
+        page_order: { type: integer }
+        settings: { type: object, additionalProperties: true }
+        updated_at: { type: string, format: date-time }
+
+    SettingsUpsertInput:
+      type: object
+      properties:
+        section_order: { type: integer }
+        page_order: { type: integer }
+        settings: { type: object, additionalProperties: true }
+      required: [settings]
+
+    # ── Projects ──
+    Project:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        status: { type: string, enum: [active, archived] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    ProjectInput:
+      type: object
+      properties:
+        name: { type: string }
+        description: { type: string }
+      required: [name]
+
+    ProjectPatch:
+      type: object
+      properties:
+        name: { type: string }
+        description: { type: string }
+        status: { type: string, enum: [active, archived] }

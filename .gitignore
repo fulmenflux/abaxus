@@ -1,6 +1,9 @@
 # Build output
 bin/
 
+# Generated SDKs (Phase 5) — run `make sdk-gen` to regenerate on demand
+sdks/
+
 # Environment / secrets
 .env
 .env.*
