@@ -36,7 +36,7 @@ func (s *TimescaleStore) Ingest(ctx context.Context, evt domain.Event) (bool, er
 		`INSERT INTO events
 		 (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at, properties, project_id)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		 ON CONFLICT (project_id, source, id) DO NOTHING`,
+		 ON CONFLICT (project_id, source, id, event_time) DO NOTHING`,
 		evt.Seq, evt.ID, evt.Source, evt.SpecVersion, evt.Type, evt.Subject,
 		evt.Data.SubscriptionID, evt.Data.Value, evt.Time, evt.ReceivedAt, evt.Data.Properties, evt.ProjectID,
 	)

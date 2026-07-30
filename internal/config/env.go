@@ -19,6 +19,7 @@ import (
 //	  CORS_ORIGINS        → cfg.Server.CORSOrigins
 //	  MAX_BATCH_SIZE      → cfg.Events.MaxBatchSize
 //	  DEDUP_WINDOW_HOURS  → cfg.Events.DedupWindowHours
+//	  RETENTION_MONTHS    → cfg.Events.RetentionMonths
 //
 //	Event store
 //	  EVENT_STORE_BACKEND      → cfg.Events.Store.Backend   (postgres|timescaledb|clickhouse)
@@ -46,6 +47,7 @@ func applyEnv(cfg *Config) {
 	overrideStr(&cfg.Server.CORSOrigins, "CORS_ORIGINS")
 	overrideInt(&cfg.Events.MaxBatchSize, "MAX_BATCH_SIZE")
 	overrideInt(&cfg.Events.DedupWindowHours, "DEDUP_WINDOW_HOURS")
+	overrideInt(&cfg.Events.RetentionMonths, "RETENTION_MONTHS")
 
 	// Event store.
 	overrideStr(&cfg.Events.Store.Backend, "EVENT_STORE_BACKEND")

@@ -30,8 +30,25 @@ ON CONFLICT (id) DO NOTHING;
 -- ULID-primary-key / global-idempotency_key schema is dropped and recreated
 -- rather than ALTERed, since the identity model itself changed (caller-
 -- assigned CloudEvents id + source replaces the server-generated id).
-DROP TABLE IF EXISTS events;
-DROP TABLE IF EXISTS idempotency_keys;
+--
+-- Guarded so this only ever fires once: Run() executes this whole script on
+-- every process startup (there is no schema-version table), so an
+-- unconditional DROP here would silently wipe events/idempotency_keys on
+-- every restart forever, not just during the one-time cutover. The guard
+-- detects the pre-CloudEvents schema by the absence of the 'source' column
+-- and never matches again once the new schema exists.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'events')
+       AND NOT EXISTS (
+           SELECT 1 FROM information_schema.columns
+           WHERE table_name = 'events' AND column_name = 'source'
+       )
+    THEN
+        DROP TABLE events;
+        DROP TABLE IF EXISTS idempotency_keys;
+    END IF;
+END $$;
 
 -- Fast pre-check table consulted by the ingest handler before enqueueing,
 -- so a duplicate can be reported synchronously without touching the events
@@ -70,6 +87,78 @@ CREATE INDEX IF NOT EXISTS idx_events_subject_type ON events (subject, type, eve
 CREATE INDEX IF NOT EXISTS idx_events_subscription ON events (subscription_id, type, event_time);
 CREATE INDEX IF NOT EXISTS idx_events_time ON events (event_time);
 CREATE INDEX IF NOT EXISTS idx_events_properties_gin ON events USING GIN (properties);
+
+-- ADR-008: monthly RANGE partitioning of events on event_time — the concrete
+-- mitigation for the Postgres scale ceiling. One-time transition, guarded via
+-- pg_partitioned_table so it only runs once (same restart-safety concern as
+-- the guarded DROP above). Postgres requires the partition key in every
+-- unique constraint, so (project_id, source, id) becomes
+-- (project_id, source, id, event_time) here: the real idempotency guarantee
+-- is the pre-insert check against idempotency_keys (ADR-003), this
+-- ON CONFLICT is defense-in-depth against concurrent double-insert races, and
+-- normal retries always resend an identical event_time.
+DO $$
+DECLARE
+    month_cursor DATE;
+    max_month    DATE;
+    partition_name TEXT;
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'events')
+       AND NOT EXISTS (
+           SELECT 1 FROM pg_partitioned_table pt
+           JOIN pg_class c ON c.oid = pt.partrelid
+           WHERE c.relname = 'events'
+       )
+    THEN
+        ALTER TABLE events RENAME TO events_unpartitioned;
+
+        CREATE TABLE events (
+            seq             TEXT NOT NULL,
+            id              TEXT NOT NULL,
+            source          TEXT NOT NULL,
+            specversion     TEXT NOT NULL DEFAULT '1.0',
+            type            TEXT NOT NULL,
+            subject         TEXT NOT NULL,
+            subscription_id TEXT,
+            value           DECIMAL(20,10) NOT NULL,
+            event_time      TIMESTAMPTZ NOT NULL,
+            received_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            properties      JSONB,
+            project_id      TEXT NOT NULL DEFAULT 'proj_default',
+            PRIMARY KEY (seq, event_time),
+            UNIQUE (project_id, source, id, event_time)
+        ) PARTITION BY RANGE (event_time);
+
+        -- Cover every month present in existing data, plus always at least
+        -- one month ahead of "now" so ingest never stalls waiting on the
+        -- rollover job (internal/pgq or an ops cron) to create the next one.
+        SELECT date_trunc('month', COALESCE(MIN(event_time), NOW())),
+               date_trunc('month', COALESCE(MAX(event_time), NOW()))
+          INTO month_cursor, max_month
+          FROM events_unpartitioned;
+
+        IF max_month < date_trunc('month', NOW()) + INTERVAL '1 month' THEN
+            max_month := date_trunc('month', NOW()) + INTERVAL '1 month';
+        END IF;
+
+        WHILE month_cursor <= max_month LOOP
+            partition_name := 'events_' || to_char(month_cursor, 'YYYY_MM');
+            EXECUTE format(
+                'CREATE TABLE IF NOT EXISTS %I PARTITION OF events FOR VALUES FROM (%L) TO (%L)',
+                partition_name, month_cursor, month_cursor + INTERVAL '1 month'
+            );
+            month_cursor := month_cursor + INTERVAL '1 month';
+        END LOOP;
+
+        -- Catch-all for rows outside the created range (very old backfills,
+        -- clock-skew edge cases) so ingest never fails outright on a missing
+        -- partition.
+        CREATE TABLE IF NOT EXISTS events_default PARTITION OF events DEFAULT;
+
+        INSERT INTO events SELECT * FROM events_unpartitioned;
+        DROP TABLE events_unpartitioned;
+    END IF;
+END $$;
 
 -- Billable metric definitions
 CREATE TABLE IF NOT EXISTS metrics (

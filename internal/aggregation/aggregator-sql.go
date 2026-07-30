@@ -26,15 +26,20 @@ func (i implSQL) SQL() string   { return sqlFor(i.t) }
 func (i implSQL) IsValid() bool { return i.t.IsValid() }
 
 // Ingest writes one event directly into the events table.
-// Uses ON CONFLICT DO NOTHING for idempotency, scoped to (project_id, source, id)
-// per ADR-003/ADR-005 — CloudEvents' own identity contract.
+// Uses ON CONFLICT DO NOTHING for idempotency, scoped to
+// (project_id, source, id, event_time) — event_time is included because
+// events is RANGE-partitioned on it (ADR-008) and Postgres requires the
+// partition key in every unique constraint. The real dedup guarantee is the
+// pre-insert check against idempotency_keys (ADR-003); this is
+// defense-in-depth against concurrent double-insert races, and normal
+// retries always resend an identical event_time.
 // Returns inserted=true only when a new row was written; inserted=false for duplicates.
 func (i implSQL) Ingest(ctx context.Context, event domain.Event) (bool, error) {
 	tag, err := i.db.Exec(ctx,
 		`INSERT INTO events
 		 (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at, properties, project_id)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		 ON CONFLICT (project_id, source, id) DO NOTHING`,
+		 ON CONFLICT (project_id, source, id, event_time) DO NOTHING`,
 		event.Seq, event.ID, event.Source, event.SpecVersion, event.Type, event.Subject,
 		event.Data.SubscriptionID, event.Data.Value, event.Time, event.ReceivedAt, event.Data.Properties, event.ProjectID,
 	)

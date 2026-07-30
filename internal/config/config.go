@@ -192,6 +192,12 @@ type EventsConfig struct {
 	Queue QueueConfig `yaml:"queue"`
 	// IngestSubscriber selects the optional external ingest source.
 	IngestSubscriber SubscriberConfig `yaml:"ingest_subscriber"`
+
+	// RetentionMonths is how many months of monthly events partitions
+	// (ADR-008) to retain before the cleanup worker drops them outright.
+	// 0 (default) means retain forever — partitioning still pays for itself
+	// via query pruning even with retention disabled.
+	RetentionMonths int `yaml:"retention_months"`
 }
 
 // Config is the top-level application configuration.

@@ -14,13 +14,20 @@ import (
 	"github.com/abaxus/abaxus-api/internal/eventstore"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/abaxus/abaxus-api/internal/queue"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"
 )
+
+// partitionLookaheadMonths is how far ahead of "now" the cleanup worker
+// keeps monthly events partitions created (ADR-008), so ingest never blocks
+// waiting on a missing partition.
+const partitionLookaheadMonths = 2
 
 // Worker consumes from a Queue and writes aggregated results via an EventStore.
 type Worker struct {
 	queue   queue.Queue
 	store   eventstore.EventStore
+	db      *pgxpool.Pool
 	log     zerolog.Logger
 	metrics *observability.Metrics
 	cfg     *config.Config
@@ -31,6 +38,7 @@ func New(app *container.App) *Worker {
 	return &Worker{
 		queue:   app.Queue,
 		store:   app.EventStore,
+		db:      app.DB,
 		log:     app.Log,
 		metrics: app.Metrics,
 		cfg:     app.Cfg,
@@ -106,6 +114,9 @@ func (w *Worker) processBatch(ctx context.Context, workerID string) int {
 //  1. Deletes expired idempotency keys.
 //  2. Resets messages stuck in 'processing' (crash recovery; no-op for Kafka).
 //  3. Removes old completed/failed queue records (no-op for Kafka).
+//  4. Rolls forward events' monthly partitions (ADR-008) so ingest never
+//     blocks on a missing partition, and drops partitions older than
+//     Events.RetentionMonths (0 = retain forever).
 func (w *Worker) StartCleanup(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
@@ -121,6 +132,18 @@ func (w *Worker) StartCleanup(ctx context.Context) {
 
 			_ = w.queue.ResetStale(ctx, time.Now().Add(-config.QueueClaimDuration))
 			_ = w.queue.Cleanup(ctx, cutoff)
+
+			if w.db != nil {
+				if err := ensureFuturePartitions(ctx, w.db, partitionLookaheadMonths); err != nil {
+					w.log.Error().Err(err).Msg("ensure future events partitions failed")
+				}
+				dropped, err := dropExpiredPartitions(ctx, w.db, w.cfg.Events.RetentionMonths)
+				if err != nil {
+					w.log.Error().Err(err).Msg("drop expired events partitions failed")
+				} else if len(dropped) > 0 {
+					w.log.Info().Strs("partitions", dropped).Msg("dropped expired events partitions")
+				}
+			}
 		}
 	}
 }

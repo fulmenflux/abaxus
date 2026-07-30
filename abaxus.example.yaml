@@ -54,6 +54,12 @@ events:
   # Env: DEDUP_WINDOW_HOURS
   dedup_window_hours: 24
 
+  # How many months of monthly events partitions (ADR-008) to retain before
+  # the cleanup worker drops them (a DROP TABLE, not a row DELETE). 0 (the
+  # default) retains forever — see docs/operations.md.
+  # Env: RETENTION_MONTHS
+  retention_months: 0
+
   # ── Event store ─────────────────────────────────────────────────────────────
   store:
     # Storage backend for event rows, aggregates, and idempotency keys.
