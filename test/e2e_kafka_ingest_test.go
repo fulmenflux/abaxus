@@ -110,9 +110,7 @@ func (s *KafkaIngestSuite) SetupSuite() {
 
 	// ── 2. Kafka container ────────────────────────────────────────────────────
 
-	kafkaCtr, err := tckafka.RunContainer(s.ctx,
-		testcontainers.WithImage("confluentinc/confluent-local:7.5.0"),
-	)
+	kafkaCtr, err := tckafka.Run(s.ctx, "confluentinc/confluent-local:7.5.0")
 	require.NoError(s.T(), err)
 	s.kafkaContainer = kafkaCtr
 
