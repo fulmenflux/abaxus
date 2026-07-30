@@ -63,6 +63,10 @@ func TestDefaultRegistry_BuiltinsResolve(t *testing.T) {
 	adyenProvider, err := r.New("adyen", json.RawMessage(`{"api_key":"key123","merchant_account":"MerchantX"}`))
 	require.NoError(t, err)
 	require.Equal(t, "adyen", adyenProvider.Name())
+
+	worldpayProvider, err := r.New("worldpay", json.RawMessage(`{"api_key":"key123","merchant_id":"mrch_1"}`))
+	require.NoError(t, err)
+	require.Equal(t, "worldpay", worldpayProvider.Name())
 }
 
 func TestNewStripeFromSettings_MissingSecretKey(t *testing.T) {
@@ -82,5 +86,20 @@ func TestNewAdyenFromSettings_MissingAPIKey(t *testing.T) {
 
 func TestNewAdyenFromSettings_MalformedJSON(t *testing.T) {
 	_, err := newAdyenFromSettings(json.RawMessage(`not json`))
+	require.ErrorIs(t, err, ErrInvalidCredentials)
+}
+
+func TestNewWorldpayFromSettings_MissingMerchantID(t *testing.T) {
+	_, err := newWorldpayFromSettings(json.RawMessage(`{"api_key":"key123"}`))
+	require.ErrorIs(t, err, ErrInvalidCredentials)
+}
+
+func TestNewWorldpayFromSettings_MissingAPIKey(t *testing.T) {
+	_, err := newWorldpayFromSettings(json.RawMessage(`{"merchant_id":"mrch_1"}`))
+	require.ErrorIs(t, err, ErrInvalidCredentials)
+}
+
+func TestNewWorldpayFromSettings_MalformedJSON(t *testing.T) {
+	_, err := newWorldpayFromSettings(json.RawMessage(`not json`))
 	require.ErrorIs(t, err, ErrInvalidCredentials)
 }

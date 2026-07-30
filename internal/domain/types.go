@@ -704,6 +704,12 @@ type AdyenCredentials struct {
 	LiveURLPrefix   string `json:"live_url_prefix,omitempty"` // required for live
 }
 
+type WorldpayCredentials struct {
+	APIKey      string `json:"api_key"`
+	MerchantID  string `json:"merchant_id"` // Payrix/Worldpay for Platforms entity (merchant) id
+	Environment string `json:"environment"` // "test" | "live"
+}
+
 type CustomerListResponse struct {
 	Customers  []Customer       `json:"customers"`
 	Pagination CursorPagination `json:"pagination"`

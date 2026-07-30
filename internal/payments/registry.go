@@ -67,4 +67,5 @@ func DefaultRegistry() *ProvidersRegistry {
 func RegisterBuiltins(r *ProvidersRegistry) {
 	r.Register("stripe", newStripeFromSettings)
 	r.Register("adyen", newAdyenFromSettings)
+	r.Register("worldpay", newWorldpayFromSettings)
 }

@@ -32,7 +32,7 @@ jobs:
           cache: true
       - uses: golangci/golangci-lint-action@v6
         with:
-          version: latest
+          version: v2.12.2
           args: --timeout=5m
 
   test:
@@ -57,7 +57,7 @@ jobs:
       - name: Build image
         run: docker build -t abaxus-api:ci .
       - name: Scan image (Trivy)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: abaxus-api:ci
           severity: CRITICAL,HIGH
