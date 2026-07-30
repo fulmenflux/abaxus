@@ -1,139 +1,134 @@
+<div align="center">
+
 # ABAXUS
 
-**Usage-based metering and billing, built to run where your data already lives.**
+Usage-based metering and billing that runs where your data already lives.
 
-ABAXUS is the metering and billing engine for teams selling on consumption, API calls, seats, or agent/outcome-based pricing. It ingests events at scale, meters them correctly, prices them, invoices them, and hands you an audit trail you can defend to a customer, an auditor, or a regulator — all from a single Go binary backed by PostgreSQL.
+[Architecture](ARCHITECTURE.md) |
+[Operations](docs/operations.md) |
+[API Reference](api/openapi.yaml) |
+[Helm Chart](charts/abaxus-api)
 
-If you have evaluated OpenMeter or Lago and stalled on "now I need to run Kafka and ClickHouse" or "now I need Postgres *and* Redis *and* five services," ABAXUS is built for that exact moment.
+[![CI Status](https://img.shields.io/github/actions/workflow/status/ABAXUS-Software/abaxus/ci.yml?style=flat-square)](https://github.com/ABAXUS-Software/abaxus/actions/workflows/ci.yml)
+[![Go Report Card](https://goreportcard.com/badge/github.com/ABAXUS-Software/abaxus?style=flat-square)](https://goreportcard.com/report/github.com/ABAXUS-Software/abaxus)
+![GitHub Stars](https://img.shields.io/github/stars/ABAXUS-Software/abaxus?style=flat-square)
 
----
+</div>
 
-## Why engineering leaders pick ABAXUS
+ABAXUS meters events, prices them, invoices them, and hands you an audit trail you can defend to a customer, an auditor, or a regulator — all from a single Go binary backed by PostgreSQL. No Kafka. No ClickHouse. No Redis. If you've evaluated OpenMeter or Lago and stalled at "now I need to run four more services," ABAXUS is built for that exact moment.
 
-**One binary, one dependency.** The core requires PostgreSQL — nothing else. No Kafka, no ClickHouse, no Redis to stand up, patch, back up, and staff for. `docker run` gets you a working billing engine. Fewer moving parts is fewer things that page someone at 2am.
+## Features
 
-**Metering accuracy at volume, not just at demo scale.** Events meter on `event_time`, not `ingest_time`, with explicit clock-skew tolerance and a configurable late-event policy (`accept_into_open_period` | `route_to_next_period` | `reject` | `quarantine`). Idempotency is enforced by a Postgres constraint on `(tenant_id, source, id)` — unbounded within your retention window, not a memory-bounded dedup buffer that silently double-bills on a late retry. A built-in `POST /v1/usage/verify` endpoint recomputes usage from raw events and reports drift against the materialized aggregate on demand, so "why is this invoice this number" is a query, not an incident.
+- **Usage Metering** — Ingest events over REST, [CloudEvents](https://cloudevents.io), OpenTelemetry (OTLP), or Kafka. Meter on `event_time` with explicit clock-skew tolerance and a configurable late-event policy, so out-of-order arrivals never silently corrupt a period.
+- **Usage-Based Billing** — Price and invoice from metered usage, single or bulk. Tiered and graduated pricing, plus native Stripe, Adyen, and Worldpay payments.
+- **Drift Verification** — `POST /v1/usage/verify` recomputes usage from raw events and reports drift against the materialized aggregate, on demand. "Why is this invoice this number" is a query, not an incident.
+- **Entitlements** — Multi-subscription resolution (OR / SUM / latest) for boolean, limit, and custom feature gates.
+- **Plan & Subscription Versioning** — Amend plans and subscriptions with a clean amendment trail, without rewriting billing history.
+- **Audit Ledger** — Append-only and hash-chained across every plan, subscription, entitlement, invoice, and payment change.
+- **Webhooks & Export** — At-least-once delivery with retry and a dead-letter queue; export usage and ledger data to warehouse-friendly sinks.
+- **Outcome-Based Billing** — Meter agent runs and AI completions as first-class metric semantics, not a counter workaround.
 
-**Modular ingestion, not a single funnel.** REST, CloudEvents (`application/cloudevents+json`), OpenTelemetry (OTLP), and an optional Kafka subscriber all feed the same ingestion pipeline. Add a connector without touching pricing, invoicing, or entitlements. Outcome-based events (resolved tickets, completed agent runs, model invocations) are first-class metric semantics, not a counter workaround — relevant if any part of what you bill for is an AI agent or automation outcome rather than a raw request count.
+## Data Sovereignty
 
-**Data sovereignty by architecture, not by policy.** Because the core is one binary against Postgres, it runs co-located with your events and your customers' data — in your own Kubernetes cluster, your own VPC, or your own region — with nothing required to cross a vendor boundary to compute a bill. For engineering and security leadership evaluating vendors under the EU **NIS2 directive**, or any regime that scrutinizes where billing and usage data physically sits and who can access it, that's a structural answer, not a compliance questionnaire answer.
+ABAXUS is one binary against Postgres, so it runs co-located with your events and your customers' data — in your own Kubernetes cluster, your own VPC, your own region — with nothing required to cross a vendor boundary to compute a bill. For teams evaluating vendors under the EU **NIS2 directive**, or any regime that scrutinizes where billing data physically sits, that's a structural answer, not a compliance questionnaire.
 
-**An honest open-core boundary.** The OSS core is complete through invoicing and payments — metrics, versioned price plans, customers, subscriptions, multi-source ingestion, pricing, single/bulk invoicing, Stripe/Adyen/Worldpay payments, entitlements, plan/subscription versioning, webhooks, an append-only hash-chained audit ledger, and usage export. You are not paying to unlock SSO or a UI that should have shipped for free. The commercial layer sells assurance and finance-grade value (continuous reconciliation, revenue recognition, multi-region federation) on top of a core that already runs a real billing operation unaided.
+## Getting Started
 
----
-
-## Deployment options
-
-Pick the one that matches your operating model — the core binary and its guarantees don't change between them.
-
-| Option | What you run | Best for |
-|---|---|---|
-| **Single binary** | `abaxus-api` + PostgreSQL | Fastest path to production; smallest footprint; the reference deployment |
-| **Docker / docker-compose** | Container image + Postgres container | Local dev, staging, small production deployments |
-| **Kubernetes (Helm)** | `charts/abaxus-api` — Deployment + HA-ready Postgres work queue, `FOR UPDATE SKIP LOCKED` claim pattern so replicas never double-process | Teams standardizing on k8s; horizontal scale-out of stateless API replicas |
-| **Dedicated managed environment** | ABAXUS deployed into your own cloud account/region, isolated from shared infrastructure | Regulated or sovereignty-sensitive workloads (NIS2, sector-specific data-residency rules) where "same cluster, same region, same account as our own systems" is a requirement, not a preference |
-
-Optional components — a Kafka ingest subscriber for very high-volume fan-in, and an analytical `UsageReader` adapter (DuckDB/ClickHouse) for the largest tenants — sit behind the same interfaces and are never required to run the product.
-
-### Quick start
+### Self-hosted
 
 ```bash
+git clone https://github.com/ABAXUS-Software/abaxus.git
+cd abaxus
 docker compose up
 ```
 
-```bash
-helm install abaxus ./charts/abaxus-api
-```
-
-Full configuration reference: [`abaxus.example.yaml`](abaxus.example.yaml). Operational guidance (partitioning, retention, backups, `/healthz` `/readyz` `/metrics`): [`docs/operations.md`](docs/operations.md).
-
----
-
-## Configuration
-
-Every setting has a YAML key, an environment variable, and a built-in default. Precedence, highest to lowest: **environment variables** → **YAML file/inline text** → **built-in defaults**. Secrets (`DATABASE_URL`, `API_MASTER_KEY`, `ENCRYPTION_KEY`) should always come from the environment or a secrets manager, never committed to YAML.
-
-### Binary / bare-metal / docker-compose
+Send your first event:
 
 ```bash
-abaxus-api --config /etc/abaxus/abaxus.yaml
-# or
-abaxus-api --config-text "$(cat config-snippet.yaml)"
+curl -X POST http://localhost:8080/v1/events \
+  -H "Authorization: Bearer $API_MASTER_KEY" \
+  -H "Content-Type: application/cloudevents+json" \
+  -d '{
+    "id": "evt_001",
+    "specversion": "1.0",
+    "type": "api_calls",
+    "subject": "cust_123",
+    "time": "2026-07-30T12:00:00Z",
+    "data": { "value": 1 }
+  }'
 ```
 
-The annotated reference for every key — HTTP server, PostgreSQL connection, security keys, event pipeline (batch limits, dedup window, partition retention), event store backend (`postgres` | `timescaledb` | `clickhouse`), internal queue backend (`postgres` | `kafka`), and the optional external Kafka ingest subscriber — lives in [`abaxus.example.yaml`](abaxus.example.yaml). Minimal example:
+Query usage back:
 
-```yaml
-server:
-  port: "8080"
-  log_level: info
-database:
-  url: "postgres://abaxus:secret@localhost:5432/abaxus?sslmode=disable"
-security:
-  master_key: ""      # Env: API_MASTER_KEY
-  encryption_key: ""   # Env: ENCRYPTION_KEY — openssl rand -hex 32
-events:
-  max_batch_size: 1000
-  dedup_window_hours: 24
-  store:
-    backend: postgres  # or timescaledb, clickhouse
-  queue:
-    backend: postgres   # or kafka
+```bash
+curl "http://localhost:8080/v1/usage?customer_id=cust_123&metric_key=api_calls" \
+  -H "Authorization: Bearer $API_MASTER_KEY" | jq
 ```
 
-### Kubernetes (Helm)
-
-The chart's `values.yaml` mirrors `internal/config/config.go`'s `Config` struct field-for-field under a top-level `config:` key, rendered into a `ConfigMap` and mounted as YAML — the same schema as `abaxus.example.yaml`, just camelCased for Helm convention:
-
-```yaml
-# values.yaml (excerpt)
-replicaCount: 2
-
-config:
-  server:
-    logLevel: info
-    corsOrigins: "*"
-  events:
-    maxBatchSize: 1000
-    dedupWindowHours: 24
-    retentionMonths: 0        # 0 = retain forever
-    store:
-      backend: postgres        # postgres | timescaledb | clickhouse
-    queue:
-      backend: postgres         # postgres | kafka
-
-# Secrets are deliberately kept out of `config:` — see below
-secret:
-  create: false
-  existingSecret: abaxus-secrets   # DATABASE_URL, API_MASTER_KEY, ENCRYPTION_KEY
-
-migrationJob:
-  enabled: true   # runs one-time schema migrations to completion before the
-                   # rolling update starts, via a pre-install/pre-upgrade hook
-```
+### Kubernetes
 
 ```bash
 helm install abaxus ./charts/abaxus-api -f my-values.yaml
 ```
 
-For real deployments, set `secret.create=false` and `secret.existingSecret` to a Secret you manage out-of-band (sealed-secrets, External Secrets Operator, your cloud KMS) rather than letting the chart create one from plain values. Rolling updates are safe by design: migrations are idempotent and self-applied on boot (guarded, see `docs/operations.md`), and every background worker uses `FOR UPDATE SKIP LOCKED`, so old and new pod versions can run side by side mid-rollout without double-processing.
+Migrations run to completion via a pre-install/pre-upgrade hook before the rolling update starts. Every background worker uses `FOR UPDATE SKIP LOCKED`, so old and new pod versions can run side by side mid-rollout without double-processing.
 
----
+### Configuration
 
-## What's in the core
+Every setting has a YAML key, an environment variable, and a built-in default (env always wins). Secrets — `DATABASE_URL`, `API_MASTER_KEY`, `ENCRYPTION_KEY` — should come from the environment or a secrets manager, never committed to YAML.
 
-Metric definitions and aggregation · versioned price plans · customers · subscriptions · event ingestion (REST/CloudEvents/OTLP/Kafka, single/batch/backfill) · eventual + exact usage with a drift-verify endpoint · pricing calculation · single/bulk invoicing · Stripe, Adyen, and Worldpay payments · entitlements with multi-subscription resolution · plan/subscription versioning and amendments · webhooks with retry + DLQ · append-only hash-chained audit ledger · usage and ledger export · Prometheus metrics · OpenAPI spec.
+| Where | Reference |
+|---|---|
+| Binary / docker-compose | [`abaxus.example.yaml`](abaxus.example.yaml) — the annotated reference for every key |
+| Helm | [`charts/abaxus-api/values.yaml`](charts/abaxus-api/values.yaml) — mirrors the same schema under `config:`, camelCased |
 
-For the architecture decisions behind these — why Postgres-only, why CloudEvents, why the audit ledger is hash-chained, how the open-core boundary is drawn — see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+```bash
+abaxus-api --config /etc/abaxus/abaxus.yaml
+```
 
----
+## Deployment Topologies
 
-## API reference
+| Topology | What you run | Best for |
+|---|---|---|
+| Single binary | `abaxus-api` + PostgreSQL | Fastest path to production, smallest footprint |
+| Docker Compose | Container + Postgres container | Local dev, staging, small production |
+| Kubernetes (Helm) | Stateless replicas + HA Postgres work queue | Teams standardized on k8s, horizontal scale-out |
+| Dedicated environment | ABAXUS in your own cloud account/region | Regulated or sovereignty-sensitive workloads |
 
-The OpenAPI spec ([`api/openapi.yaml`](api/openapi.yaml)) is the source of truth. Generated SDKs and interactive docs are built from it.
+Kafka ingest and an analytical `UsageReader` adapter (DuckDB/ClickHouse) are optional add-ons behind the same interfaces — never required to run the product.
 
----
+## Why not just use OpenMeter or Lago?
 
-## Status
+| | OpenMeter | Lago | ABAXUS |
+|---|---|---|---|
+| Required runtime deps | Kafka + ClickHouse | Postgres + Redis + 5 services | Postgres only |
+| Deploy unit | Multiple services | docker-compose stack | Single Go binary |
+| Payments in OSS | Via Stripe app | Limited | Stripe + Adyen + Worldpay native |
+| Built-in correctness self-check | No | No | `POST /v1/usage/verify` |
+| Outcome / agentic billing | Counter-centric | Counter-centric | First-class outcome events |
 
-Actively developed. The architecture and roadmap are documented in [`ARCHITECTURE.md`](ARCHITECTURE.md), including what's already shipped versus what's tracked as an ADR-driven addition.
+The full reasoning behind each of these — and the open-core boundary between what's free and what's commercial — is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## SDKs
+
+Generated from the published [OpenAPI spec](api/openapi.yaml) — the spec is the source of truth, not the generated code.
+
+```bash
+make sdk-gen        # Go, TypeScript, and Python clients into sdks/
+```
+
+## Architecture
+
+Postgres-only single-binary runtime, `event_time` metering with clock-skew and late-event policy, unbounded idempotency, hash-chained audit ledger, CloudEvents as the canonical envelope, and the open-core boundary — every decision is recorded as an ADR in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Development
+
+```bash
+go build ./...
+go vet ./...
+go test ./... -race
+```
+
+## License
+
+Not yet finalized. See [ARCHITECTURE.md](ARCHITECTURE.md#6-open-core-boundary-what-ships-where) for the intended open-core split between the OSS core and the commercial control plane.
