@@ -30,6 +30,7 @@ func main() {
 	// ── Flags ─────────────────────────────────────────────────────────────────
 	configFile := flag.String("config", "", "Path to YAML configuration file (optional; env vars override)")
 	configText := flag.String("config-text", "", "Inline YAML configuration string (optional; env vars override)")
+	migrateOnly := flag.Bool("migrate-only", false, "Run database migrations and exit, without starting the HTTP server or workers")
 	flag.Parse()
 
 	// ── Config ────────────────────────────────────────────────────────────────
@@ -61,6 +62,16 @@ func main() {
 		logger.Fatal().Err(err).Msg("migration failed")
 	}
 	logger.Info().Msg("database migrations applied")
+
+	// --migrate-only: used by the Helm chart's pre-upgrade hook Job to run
+	// the one-time, guarded schema transitions (CloudEvents cutover, events
+	// partitioning — see internal/migrations) to completion in a single pod
+	// before the Deployment's N replicas start, rather than letting them all
+	// race the same guarded DDL concurrently on first rollout.
+	if *migrateOnly {
+		logger.Info().Msg("migrate-only: exiting after migrations")
+		return
+	}
 
 	// ── Audit writer ──────────────────────────────────────────────────────────
 	auditWriter := audit.New(pool, logger)

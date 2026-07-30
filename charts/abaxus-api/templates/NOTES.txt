@@ -1,0 +1,29 @@
+Abaxus Core has been deployed.
+
+1. Get the application URL:
+{{- if .Values.ingress.enabled }}
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}{{ (index .paths 0).path }}
+{{- end }}
+{{- else if contains "NodePort" .Values.service.type }}
+  export NODE_PORT=$(kubectl get -o jsonpath="{.spec.ports[0].nodePort}" services {{ include "abaxus-api.fullname" . }})
+  export NODE_IP=$(kubectl get nodes -o jsonpath="{.items[0].status.addresses[0].address}")
+  echo http://$NODE_IP:$NODE_PORT
+{{- else if contains "ClusterIP" .Values.service.type }}
+  kubectl port-forward svc/{{ include "abaxus-api.fullname" . }} 8080:{{ .Values.service.port }}
+  echo http://localhost:8080/health
+{{- end }}
+
+2. Check the migration Job completed before expecting the API to be ready:
+   kubectl get jobs -l app.kubernetes.io/instance={{ .Release.Name }}
+
+3. Secrets: this release {{ if .Values.secret.create }}created a Secret from
+   the values you passed under `secret:` — for production, set
+   secret.create=false and secret.existingSecret to a Secret you manage
+   out-of-band instead{{ else }}is using the existing Secret
+   {{ .Values.secret.existingSecret | quote }}{{ end }}.
+
+4. Topology 1 in the README ("one binary + PostgreSQL") is the default here
+   — Kafka and an analytical event store are opt-in via config.events.queue
+   / config.events.store, never required. See docs/operations.md for backup
+   guidance, HA/replica-safety notes, and events partitioning/retention.

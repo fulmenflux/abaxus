@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "abaxus-api.configMapName" . }}
+  labels:
+    {{- include "abaxus-api.labels" . | nindent 4 }}
+data:
+  # Non-secret config only — mounted and passed via --config. Secrets
+  # (DATABASE_URL, API_MASTER_KEY, ENCRYPTION_KEY) are env vars sourced from
+  # the Secret (templates/secret.yaml), which always take precedence per
+  # config.Load's env-overrides-YAML rule (internal/config/config.go).
+  abaxus.yaml: |
+    server:
+      log_level: {{ .Values.config.server.logLevel | quote }}
+      cors_origins: {{ .Values.config.server.corsOrigins | quote }}
+    events:
+      max_batch_size: {{ .Values.config.events.maxBatchSize }}
+      dedup_window_hours: {{ .Values.config.events.dedupWindowHours }}
+      retention_months: {{ .Values.config.events.retentionMonths }}
+      store:
+        backend: {{ .Values.config.events.store.backend | quote }}
+        clickhouse:
+          dsn: {{ .Values.config.events.store.clickhouse.dsn | quote }}
+          meta_backend: {{ .Values.config.events.store.clickhouse.metaBackend | quote }}
+      queue:
+        backend: {{ .Values.config.events.queue.backend | quote }}
+        kafka:
+          brokers: {{ .Values.config.events.queue.kafka.brokers | quote }}
+          topic: {{ .Values.config.events.queue.kafka.topic | quote }}
+          consumer_group: {{ .Values.config.events.queue.kafka.consumerGroup | quote }}
+      ingest_subscriber:
+        backend: {{ .Values.config.events.ingestSubscriber.backend | quote }}
+        kafka:
+          brokers: {{ .Values.config.events.ingestSubscriber.kafka.brokers | quote }}
+          topic: {{ .Values.config.events.ingestSubscriber.kafka.topic | quote }}
+          consumer_group: {{ .Values.config.events.ingestSubscriber.kafka.consumerGroup | quote }}

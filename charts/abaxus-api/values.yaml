@@ -1,0 +1,148 @@
+# Default values for abaxus-api.
+# Field names under `config:` mirror internal/config/config.go's Config
+# struct — kept in sync deliberately so this file stays the reference for
+# what's actually configurable.
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/abaxus/abaxus-api
+  # Defaults to Chart.AppVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+# Deployment.spec.strategy: the app self-migrates on every boot
+# (internal/migrations, guarded/idempotent) and every worker uses
+# FOR UPDATE SKIP LOCKED, so rolling updates with overlapping old/new pods
+# are safe — see docs/operations.md. migrationJob (below) still runs the
+# one-time schema transitions to completion in a single pod first, so N
+# replicas never race the *first-ever* guarded DDL on initial rollout.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  fsGroup: 65532
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: abaxus.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 15
+
+readinessProbe:
+  httpGet:
+    path: /health/ready
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+
+# ── Application config (rendered into a ConfigMap, mounted as YAML) ─────────
+# Secrets (database URL, master key, encryption key) are deliberately not
+# here — see the `secret:` section below.
+config:
+  server:
+    logLevel: info
+    corsOrigins: "*"
+  events:
+    maxBatchSize: 1000
+    dedupWindowHours: 24
+    # Months of monthly events partitions (ADR-008) to retain before the
+    # cleanup worker drops them. 0 = retain forever. See docs/operations.md.
+    retentionMonths: 0
+    store:
+      # postgres | timescaledb | clickhouse
+      backend: postgres
+      clickhouse:
+        dsn: ""
+        metaBackend: postgres
+    queue:
+      # postgres | kafka
+      backend: postgres
+      kafka:
+        brokers: ""
+        topic: abaxus.events
+        consumerGroup: abaxus-worker
+    ingestSubscriber:
+      # noop | kafka
+      backend: noop
+      kafka:
+        brokers: ""
+        topic: abaxus.ingest
+        consumerGroup: abaxus-ingest
+
+# ── Secrets ───────────────────────────────────────────────────────────────
+# By default this chart creates a Secret from the values below. For real
+# deployments, prefer setting secret.create=false and secret.existingSecret
+# to a Secret you manage out-of-band (sealed-secrets, External Secrets
+# Operator, etc.) with the same three keys: DATABASE_URL, API_MASTER_KEY,
+# ENCRYPTION_KEY.
+secret:
+  create: true
+  existingSecret: ""
+  databaseUrl: ""
+  masterKey: ""
+  encryptionKey: ""
+
+# One-time migration Job (pre-install/pre-upgrade Helm hook) — see the
+# strategy comment above for why this exists as a separate step.
+migrationJob:
+  enabled: true
+  backoffLimit: 3
+  activeDeadlineSeconds: 300

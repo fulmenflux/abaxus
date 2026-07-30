@@ -1,0 +1,17 @@
+apiVersion: v2
+name: abaxus-api
+description: >
+  Abaxus Core — usage-based billing platform. Single binary + PostgreSQL by
+  default; Kafka and an analytical event store (TimescaleDB/ClickHouse) are
+  optional, never required.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+home: https://github.com/abaxus/abaxus-api
+keywords:
+  - billing
+  - metering
+  - usage-based-billing
+  - cloudevents
+maintainers:
+  - name: Abaxus
