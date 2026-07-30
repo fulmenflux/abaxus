@@ -2,12 +2,26 @@ package payments
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 
+	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/shopspring/decimal"
 	stripe "github.com/stripe/stripe-go/v76"
 	"github.com/stripe/stripe-go/v76/client"
 )
+
+// newStripeFromSettings is this provider's Factory (see registry.go). It owns
+// parsing and validating domain.StripeCredentials — Service never sees this
+// shape.
+func newStripeFromSettings(rawSettings json.RawMessage) (Provider, error) {
+	var creds domain.StripeCredentials
+	if err := json.Unmarshal(rawSettings, &creds); err != nil || creds.SecretKey == "" {
+		return nil, fmt.Errorf("%w: stripe secret_key missing or invalid", ErrInvalidCredentials)
+	}
+	return newStripe(creds.SecretKey), nil
+}
 
 // stripeProvider implements Provider using the Stripe Payments API.
 // Each instance wraps its own stripe client so the secret key never touches

@@ -46,6 +46,52 @@ type Provider interface {
 	Charge(ctx context.Context, params ChargeParams) (ChargeResult, error)
 }
 
+// SessionParams is the input to SessionProvider.CreateSession.
+type SessionParams struct {
+	// CustomerID is Abaxus's own customer ID, used as the provider-side
+	// shopper/customer reference so a stored payment method can be
+	// associated with this customer later.
+	CustomerID string
+	ReturnURL  string
+	Currency   string
+}
+
+// SessionResult is returned by SessionProvider.CreateSession — enough for a
+// browser-side SDK (e.g. Adyen's Web Drop-in) to complete tokenisation
+// without raw card data ever reaching this server.
+type SessionResult struct {
+	SessionID   string `json:"session_id"`
+	SessionData string `json:"session_data"`
+	ClientKey   string `json:"client_key"`
+	Environment string `json:"environment"`
+}
+
+// StoredMethod is returned by SessionProvider.FetchStoredMethod — the
+// display-safe details of a payment method the provider tokenised and
+// stored on the provider's side.
+type StoredMethod struct {
+	// ProviderMethodReference is the provider's own ID for the stored method
+	// (e.g. Adyen's recurringDetailReference), used as the token in later
+	// ChargeParams.Token.
+	ProviderMethodReference string
+	Brand                   string // e.g. "visa", "mc"
+	Last4                   string
+	ExpiryMonth             int
+	ExpiryYear              int
+}
+
+// SessionProvider is an optional capability: providers whose tokenisation
+// flow is a browser-side session (Adyen's Drop-in) implement it in addition
+// to Provider. Providers that tokenise a different way (e.g. Stripe's
+// PaymentMethod attached client-side, no session step) simply don't
+// implement this interface — callers type-assert and treat its absence as
+// "not supported by this provider", not an error in the provider itself.
+type SessionProvider interface {
+	Provider
+	CreateSession(ctx context.Context, params SessionParams) (SessionResult, error)
+	FetchStoredMethod(ctx context.Context, shopperReference string) (StoredMethod, error)
+}
+
 // ── Sentinel errors ───────────────────────────────────────────────────────────
 
 // ErrNoPaymentMethod is returned when the customer has no stored payment method.

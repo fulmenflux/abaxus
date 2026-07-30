@@ -11,28 +11,49 @@ import (
 	"strings"
 	"time"
 
+	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/shopspring/decimal"
 )
 
 // ── Provider implementation ───────────────────────────────────────────────────
 
-// adyenProvider implements Provider using the Adyen Checkout API.
-// Each instance is scoped to one set of credentials.
+// adyenProvider implements Provider and SessionProvider using the Adyen
+// Checkout API. Each instance is scoped to one set of credentials.
 type adyenProvider struct {
 	apiKey          string
 	merchantAccount string
 	checkoutBaseURL string // e.g. https://checkout-test.adyen.com/v71
+	clientKey       string // browser-side key for the Drop-in, echoed back in SessionResult
+	environment     string // "test" | "live" — also selects the recurring-API base URL
 }
 
-func newAdyen(apiKey, merchantAccount, environment, liveURLPrefix string) Provider {
+var (
+	_ Provider        = (*adyenProvider)(nil)
+	_ SessionProvider = (*adyenProvider)(nil)
+)
+
+// newAdyenFromSettings is this provider's Factory (see registry.go). It owns
+// parsing and validating domain.AdyenCredentials — Service never sees this
+// shape.
+func newAdyenFromSettings(rawSettings json.RawMessage) (Provider, error) {
+	var creds domain.AdyenCredentials
+	if err := json.Unmarshal(rawSettings, &creds); err != nil || creds.APIKey == "" {
+		return nil, fmt.Errorf("%w: adyen api_key missing or invalid", ErrInvalidCredentials)
+	}
+	return newAdyen(creds), nil
+}
+
+func newAdyen(creds domain.AdyenCredentials) *adyenProvider {
 	base := "https://checkout-test.adyen.com/v71"
-	if environment == "live" && liveURLPrefix != "" {
-		base = fmt.Sprintf("https://%s-checkout-live.adyenpayments.com/checkout/v71", liveURLPrefix)
+	if creds.Environment == "live" && creds.LiveURLPrefix != "" {
+		base = fmt.Sprintf("https://%s-checkout-live.adyenpayments.com/checkout/v71", creds.LiveURLPrefix)
 	}
 	return &adyenProvider{
-		apiKey:          apiKey,
-		merchantAccount: merchantAccount,
+		apiKey:          creds.APIKey,
+		merchantAccount: creds.MerchantAccount,
 		checkoutBaseURL: base,
+		clientKey:       creds.ClientKey,
+		environment:     creds.Environment,
 	}
 }
 
@@ -84,31 +105,29 @@ func (p *adyenProvider) Charge(_ context.Context, params ChargeParams) (ChargeRe
 	}, nil
 }
 
-// ── Session helper (used by customers handler for Drop-in tokenisation) ───────
+// ── SessionProvider implementation (Drop-in tokenisation) ────────────────────
+//
+// CreateSession and FetchStoredMethod together implement SessionProvider
+// (see provider.go). Adyen is currently the only provider whose tokenisation
+// flow needs a browser-side session step — a future provider that doesn't
+// need one (e.g. Stripe's client-side-attached PaymentMethod flow) simply
+// doesn't implement this interface.
 
-// AdyenSessionResult is the response for POST /v1/customers/:id/adyen-session.
-// The browser uses this to initialise the Adyen Web Drop-in.
-type AdyenSessionResult struct {
-	SessionID   string `json:"session_id"`
-	SessionData string `json:"session_data"`
-	ClientKey   string `json:"client_key"`
-	Environment string `json:"environment"`
-}
-
-// AdyenCreateSession calls Adyen's /sessions endpoint to create a zero-auth
+// CreateSession calls Adyen's /sessions endpoint to create a zero-auth
 // card-storage session. The browser Drop-in uses the returned session to
 // tokenise a card without raw card data hitting our servers.
-func AdyenCreateSession(ctx context.Context, apiKey, merchantAccount, checkoutBaseURL, clientKey, environment, shopperRef, returnURL, currency string) (AdyenSessionResult, error) {
+func (p *adyenProvider) CreateSession(_ context.Context, params SessionParams) (SessionResult, error) {
+	currency := params.Currency
 	if currency == "" {
 		currency = "USD"
 	}
 
 	body := map[string]any{
-		"merchantAccount":          merchantAccount,
+		"merchantAccount":          p.merchantAccount,
 		"amount":                   map[string]any{"currency": strings.ToUpper(currency), "value": 0},
-		"reference":                "setup_" + shopperRef,
-		"returnUrl":                returnURL,
-		"shopperReference":         shopperRef,
+		"reference":                "setup_" + params.CustomerID,
+		"returnUrl":                params.ReturnURL,
+		"shopperReference":         params.CustomerID,
 		"storePaymentMethodMode":   "enabled",
 		"recurringProcessingModel": "Subscription",
 		"channel":                  "Web",
@@ -118,43 +137,31 @@ func AdyenCreateSession(ctx context.Context, apiKey, merchantAccount, checkoutBa
 		ID          string `json:"id"`
 		SessionData string `json:"sessionData"`
 	}
-	if err := adyenPost(apiKey, checkoutBaseURL+"/sessions", body, &resp); err != nil {
-		return AdyenSessionResult{}, fmt.Errorf("adyen create session: %w", err)
+	if err := adyenPost(p.apiKey, p.checkoutBaseURL+"/sessions", body, &resp); err != nil {
+		return SessionResult{}, fmt.Errorf("adyen create session: %w", err)
 	}
 	if resp.ID == "" {
-		return AdyenSessionResult{}, fmt.Errorf("adyen create session: empty session id in response")
+		return SessionResult{}, fmt.Errorf("adyen create session: empty session id in response")
 	}
-	return AdyenSessionResult{
+	return SessionResult{
 		SessionID:   resp.ID,
 		SessionData: resp.SessionData,
-		ClientKey:   clientKey,
-		Environment: environment,
+		ClientKey:   p.clientKey,
+		Environment: p.environment,
 	}, nil
 }
 
-// ── Stored payment method helper ─────────────────────────────────────────────
-
-// AdyenStoredMethod holds the details of a stored Adyen payment method
-// retrieved via listRecurringDetails.
-type AdyenStoredMethod struct {
-	RecurringDetailReference string
-	Brand                    string // e.g. "visa", "mc"
-	Last4                    string
-	ExpiryMonth              int
-	ExpiryYear               int
-}
-
-// AdyenListStoredMethod calls Adyen's listRecurringDetails endpoint and
-// returns the most recently created stored card for the given shopper reference.
-func AdyenListStoredMethod(ctx context.Context, apiKey, merchantAccount, environment, shopperRef string) (AdyenStoredMethod, error) {
+// FetchStoredMethod calls Adyen's listRecurringDetails endpoint and returns
+// the most recently created stored card for the given shopper reference.
+func (p *adyenProvider) FetchStoredMethod(_ context.Context, shopperReference string) (StoredMethod, error) {
 	recurringBase := "https://pal-test.adyen.com/pal/servlet/Recurring/v68"
-	if environment == "live" {
+	if p.environment == "live" {
 		recurringBase = "https://pal-live.adyen.com/pal/servlet/Recurring/v68"
 	}
 
 	body := map[string]any{
-		"merchantAccount":  merchantAccount,
-		"shopperReference": shopperRef,
+		"merchantAccount":  p.merchantAccount,
+		"shopperReference": shopperReference,
 		"recurring":        map[string]any{"contract": "RECURRING"},
 	}
 
@@ -173,11 +180,11 @@ func AdyenListStoredMethod(ctx context.Context, apiKey, merchantAccount, environ
 			} `json:"recurringDetail"`
 		} `json:"details"`
 	}
-	if err := adyenPost(apiKey, recurringBase+"/listRecurringDetails", body, &resp); err != nil {
-		return AdyenStoredMethod{}, fmt.Errorf("adyen list stored methods: %w", err)
+	if err := adyenPost(p.apiKey, recurringBase+"/listRecurringDetails", body, &resp); err != nil {
+		return StoredMethod{}, fmt.Errorf("adyen list stored methods: %w", err)
 	}
 	if len(resp.Details) == 0 {
-		return AdyenStoredMethod{}, fmt.Errorf("adyen: no stored payment methods found for shopper %q", shopperRef)
+		return StoredMethod{}, fmt.Errorf("adyen: no stored payment methods found for shopper %q", shopperReference)
 	}
 
 	// Sort by creationDate descending; take the most recently stored method.
@@ -197,12 +204,12 @@ func AdyenListStoredMethod(ctx context.Context, apiKey, merchantAccount, environ
 	fmt.Sscanf(d.Card.ExpiryMonth, "%d", &expMonth)
 	fmt.Sscanf(d.Card.ExpiryYear, "%d", &expYear)
 
-	return AdyenStoredMethod{
-		RecurringDetailReference: d.RecurringDetailReference,
-		Brand:                    brand,
-		Last4:                    d.Card.Number,
-		ExpiryMonth:              expMonth,
-		ExpiryYear:               expYear,
+	return StoredMethod{
+		ProviderMethodReference: d.RecurringDetailReference,
+		Brand:                   brand,
+		Last4:                   d.Card.Number,
+		ExpiryMonth:             expMonth,
+		ExpiryYear:              expYear,
 	}, nil
 }
 

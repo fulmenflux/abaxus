@@ -6,46 +6,52 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/encryption"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 )
 
-// Service resolves a payment Provider for a given customer and executes charges.
-// It owns all database lookups and decryption logic so that individual handlers
-// stay free of payment-specific concerns.
+// Service resolves a payment Provider for a given customer and executes
+// charges. It owns database lookups and decryption — concerns that apply
+// regardless of provider — and delegates everything provider-specific to
+// whatever Provider its ProvidersRegistry resolves. Service never imports or
+// references a concrete provider type; adding a provider means writing its
+// Factory (see registry.go) and registering it, with no change here.
 type Service struct {
 	db            *pgxpool.Pool
 	encryptionKey string
+	registry      *ProvidersRegistry
 }
 
-// NewService creates a Service. Inject it into any handler that needs to charge.
-func NewService(db *pgxpool.Pool, encryptionKey string) *Service {
-	return &Service{db: db, encryptionKey: encryptionKey}
+// NewService creates a Service. Inject it into any handler that needs to
+// charge. Pass DefaultRegistry() for the built-in providers (stripe, adyen),
+// or a custom registry (see RegisterBuiltins) to add your own.
+func NewService(db *pgxpool.Pool, encryptionKey string, registry *ProvidersRegistry) *Service {
+	return &Service{db: db, encryptionKey: encryptionKey, registry: registry}
 }
 
-// ProviderFor reads the customer's billing_provider, then loads the matching
-// credentials from the global payment-processing settings (integrations /
-// payment_processing). This means rotating keys in Settings takes effect
-// immediately for all customers without touching per-customer records.
-func (s *Service) ProviderFor(ctx context.Context, customerID string) (Provider, error) {
-	// 1. Resolve which provider this customer uses.
+// billingProviderFor reads which provider a customer is configured to use.
+func (s *Service) billingProviderFor(ctx context.Context, customerID string) (string, error) {
 	var providerName string
 	err := s.db.QueryRow(ctx,
 		`SELECT billing_provider FROM customers WHERE id = $1`, customerID).
 		Scan(&providerName)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, fmt.Errorf("customer %q not found", customerID)
+		return "", fmt.Errorf("customer %q not found", customerID)
 	}
 	if err != nil {
-		return nil, err
+		return "", err
 	}
+	return providerName, nil
+}
 
-	// 2. Load the global payment-processing settings row.
+// rawProviderSettings loads the global payment-processing settings row and
+// returns the raw JSON blob for one provider's key, unparsed — parsing into
+// a concrete credentials struct is each provider's own Factory's job.
+func (s *Service) rawProviderSettings(ctx context.Context, providerName string) (json.RawMessage, error) {
 	var settingsJSON []byte
-	err = s.db.QueryRow(ctx,
+	err := s.db.QueryRow(ctx,
 		`SELECT settings FROM settings
 		 WHERE section_name = 'integrations' AND page_name = 'payment_processing'`).
 		Scan(&settingsJSON)
@@ -56,96 +62,64 @@ func (s *Service) ProviderFor(ctx context.Context, customerID string) (Provider,
 		return nil, err
 	}
 
-	// 3. Parse the top-level map — keys are provider names, values are cred objects.
-	var allSettings map[string]json.RawMessage
-	if err := json.Unmarshal(settingsJSON, &allSettings); err != nil {
-		return nil, fmt.Errorf("%w: malformed payment settings JSON", ErrInvalidCredentials)
-	}
-
-	// 4. Extract and validate the matching provider credentials.
-	switch providerName {
-	case "stripe":
-		raw, ok := allSettings["stripe"]
-		if !ok {
-			return nil, fmt.Errorf("%w: stripe not configured in payment settings", ErrInvalidCredentials)
-		}
-		var creds domain.StripeCredentials
-		if err := json.Unmarshal(raw, &creds); err != nil || creds.SecretKey == "" {
-			return nil, fmt.Errorf("%w: stripe secret_key missing or invalid", ErrInvalidCredentials)
-		}
-		return newStripe(creds.SecretKey), nil
-
-	case "adyen":
-		raw, ok := allSettings["adyen"]
-		if !ok {
-			return nil, fmt.Errorf("%w: adyen not configured in payment settings", ErrInvalidCredentials)
-		}
-		var creds domain.AdyenCredentials
-		if err := json.Unmarshal(raw, &creds); err != nil || creds.APIKey == "" {
-			return nil, fmt.Errorf("%w: adyen api_key missing or invalid", ErrInvalidCredentials)
-		}
-		return newAdyen(creds.APIKey, creds.MerchantAccount, creds.Environment, creds.LiveURLPrefix), nil
-
-	default:
-		return nil, fmt.Errorf("%w: %q", ErrUnsupportedProvider, providerName)
-	}
-}
-
-// adyenCredsFromSettings loads and parses AdyenCredentials from the settings table.
-func (s *Service) adyenCredsFromSettings(ctx context.Context) (domain.AdyenCredentials, error) {
-	var settingsJSON []byte
-	err := s.db.QueryRow(ctx,
-		`SELECT settings FROM settings
-		 WHERE section_name = 'integrations' AND page_name = 'payment_processing'`).
-		Scan(&settingsJSON)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.AdyenCredentials{}, fmt.Errorf("%w: payment processing settings not configured", ErrInvalidCredentials)
-	}
-	if err != nil {
-		return domain.AdyenCredentials{}, err
-	}
 	var all map[string]json.RawMessage
 	if err := json.Unmarshal(settingsJSON, &all); err != nil {
-		return domain.AdyenCredentials{}, fmt.Errorf("%w: malformed payment settings JSON", ErrInvalidCredentials)
+		return nil, fmt.Errorf("%w: malformed payment settings JSON", ErrInvalidCredentials)
 	}
-	raw, ok := all["adyen"]
+	raw, ok := all[providerName]
 	if !ok {
-		return domain.AdyenCredentials{}, fmt.Errorf("%w: adyen not configured in payment settings", ErrInvalidCredentials)
+		return nil, fmt.Errorf("%w: %s not configured in payment settings", ErrInvalidCredentials, providerName)
 	}
-	var creds domain.AdyenCredentials
-	if err := json.Unmarshal(raw, &creds); err != nil || creds.APIKey == "" {
-		return domain.AdyenCredentials{}, fmt.Errorf("%w: adyen credentials are incomplete", ErrInvalidCredentials)
-	}
-	return creds, nil
+	return raw, nil
 }
 
-// CreateAdyenSession creates an Adyen checkout session for the Drop-in.
-// The customerID is used as the Adyen shopperReference so stored payment
-// methods can be associated with this customer later.
-func (s *Service) CreateAdyenSession(ctx context.Context, customerID, returnURL, currency string) (AdyenSessionResult, error) {
-	creds, err := s.adyenCredsFromSettings(ctx)
+// ProviderFor resolves the Provider a customer is configured to use: which
+// provider (from customers.billing_provider), that provider's raw settings
+// (from the global integrations/payment_processing settings row), then
+// builds it via the registry. This means rotating keys in Settings takes
+// effect immediately for all customers without touching per-customer
+// records, and Service itself never branches on provider name.
+func (s *Service) ProviderFor(ctx context.Context, customerID string) (Provider, error) {
+	providerName, err := s.billingProviderFor(ctx, customerID)
 	if err != nil {
-		return AdyenSessionResult{}, err
+		return nil, err
 	}
-	checkoutBase := "https://checkout-test.adyen.com/v71"
-	if creds.Environment == "live" && creds.LiveURLPrefix != "" {
-		checkoutBase = fmt.Sprintf("https://%s-checkout-live.adyenpayments.com/checkout/v71", creds.LiveURLPrefix)
+	rawSettings, err := s.rawProviderSettings(ctx, providerName)
+	if err != nil {
+		return nil, err
 	}
-	return AdyenCreateSession(ctx,
-		creds.APIKey, creds.MerchantAccount, checkoutBase, creds.ClientKey, creds.Environment,
-		customerID, returnURL, currency,
-	)
+	return s.registry.New(providerName, rawSettings)
 }
 
-// FetchAdyenStoredMethod retrieves the most recently stored payment method for
-// a customer via Adyen's listRecurringDetails API. Call this after the Drop-in
-// reports a successful authorisation to get the recurringDetailReference.
-func (s *Service) FetchAdyenStoredMethod(ctx context.Context, customerID string) (AdyenStoredMethod, error) {
-	creds, err := s.adyenCredsFromSettings(ctx)
+// CreateSession starts a browser-side tokenisation session (e.g. Adyen's
+// Web Drop-in) for a customer's configured provider. Returns
+// ErrUnsupportedProvider if that provider doesn't implement SessionProvider.
+func (s *Service) CreateSession(ctx context.Context, customerID, returnURL, currency string) (SessionResult, error) {
+	provider, err := s.ProviderFor(ctx, customerID)
 	if err != nil {
-		return AdyenStoredMethod{}, err
+		return SessionResult{}, err
 	}
-	return AdyenListStoredMethod(ctx, creds.APIKey, creds.MerchantAccount, creds.Environment, customerID)
+	sp, ok := provider.(SessionProvider)
+	if !ok {
+		return SessionResult{}, fmt.Errorf("%w: %s does not support session-based tokenisation", ErrUnsupportedProvider, provider.Name())
+	}
+	return sp.CreateSession(ctx, SessionParams{CustomerID: customerID, ReturnURL: returnURL, Currency: currency})
+}
+
+// FetchStoredMethod retrieves the most recently stored payment method for a
+// customer's configured provider. Call this after the browser-side session
+// flow reports a successful authorisation. Returns ErrUnsupportedProvider if
+// that provider doesn't implement SessionProvider.
+func (s *Service) FetchStoredMethod(ctx context.Context, customerID string) (StoredMethod, error) {
+	provider, err := s.ProviderFor(ctx, customerID)
+	if err != nil {
+		return StoredMethod{}, err
+	}
+	sp, ok := provider.(SessionProvider)
+	if !ok {
+		return StoredMethod{}, fmt.Errorf("%w: %s does not support stored payment methods", ErrUnsupportedProvider, provider.Name())
+	}
+	return sp.FetchStoredMethod(ctx, customerID)
 }
 
 // paymentCredentials holds the decrypted payment-method and provider-customer

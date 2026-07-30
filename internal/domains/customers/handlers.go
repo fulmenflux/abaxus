@@ -213,7 +213,7 @@ func (h *Handler) AdyenSession(c *fiber.Ctx) error {
 	returnURL := c.Query("return_url", "https://localhost")
 	currency := c.Query("currency", "USD")
 
-	result, err := h.paymentsSvc.CreateAdyenSession(c.UserContext(), id, returnURL, currency)
+	result, err := h.paymentsSvc.CreateSession(c.UserContext(), id, returnURL, currency)
 	if err != nil {
 		h.log.Warn().Err(err).Str("customer_id", id).Msg("create adyen session")
 		return apperr.WriteError(c, fiber.StatusUnprocessableEntity, "ADYEN_ERROR", err.Error(), "")
@@ -234,14 +234,14 @@ func (h *Handler) AdyenSessionComplete(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "customer not found", "id")
 	}
 
-	stored, err := h.paymentsSvc.FetchAdyenStoredMethod(ctx, id)
+	stored, err := h.paymentsSvc.FetchStoredMethod(ctx, id)
 	if err != nil {
 		h.log.Warn().Err(err).Str("customer_id", id).Msg("fetch adyen stored method")
 		return apperr.WriteError(c, fiber.StatusBadGateway, "ADYEN_ERROR", err.Error(), "")
 	}
 
 	result, err := h.svc.UpsertAdyenPaymentMethod(ctx, id,
-		stored.RecurringDetailReference, id,
+		stored.ProviderMethodReference, id,
 		stored.Brand, stored.Last4,
 		stored.ExpiryMonth, stored.ExpiryYear,
 	)

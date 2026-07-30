@@ -151,7 +151,7 @@ func main() {
 		Metrics:          metrics,
 		Audit:            auditWriter,
 		Webhooks:         webhooksWriter,
-		PaymentsSvc:      payments.NewService(pool, cfg.Security.EncryptionKey),
+		PaymentsSvc:      payments.NewService(pool, cfg.Security.EncryptionKey, payments.DefaultRegistry()),
 		Queue:            eventQueue,
 		IngestSubscriber: ingestSubscriber,
 		EventStore:       evtStore,
