@@ -245,8 +245,8 @@ Section numbers refer to the existing README. **Keep** unless noted.
 
 ## 6. Open-core boundary (what ships where)
 
-**OSS core (recommend Apache-2.0 for adoption and awesome-list eligibility):**
-metrics, versioned plans, customers, subscriptions, ingestion (REST/CloudEvents/OTLP/Kafka), eventual + exact usage, **verify/drift**, pricing, invoicing (single/bulk), **payments (Stripe/Adyen)**, entitlements, versioning/amendments, webhooks, **append-only hash-chained audit**, usage export, Prometheus, single binary + Helm.
+**OSS core (licensed [Elastic License 2.0](LICENSE) — source-available, free to self-host and modify, but blocks resale as a competing hosted/managed service):**
+metrics, versioned plans, customers, subscriptions, ingestion (REST/CloudEvents/OTLP/Kafka), eventual + exact usage, **verify/drift**, pricing, invoicing (single/bulk), **payments (Stripe/Adyen/Worldpay)**, entitlements, versioning/amendments, webhooks, **append-only hash-chained audit**, usage export, Prometheus, single binary + Helm.
 
 **Commercial control plane (separate product, cross-platform via the Usage Ledger Interface):**
 continuous reconciliation + dollar-quantified leakage detection + approved correction workflow (opportunity #1), revenue recognition / ASC 606 (#6), cost governance / budgets / caps / forecasting, multi-region federation and consolidation, tamper-evident audit with external anchoring + RBAC/SSO + compliance exports, customer-facing usage transparency / predictive bill-shock (#3), AI cost attribution (#2).

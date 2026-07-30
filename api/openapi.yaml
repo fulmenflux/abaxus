@@ -10,7 +10,8 @@ info:
     `sdk-gen` target) — keep it in sync with internal/server/server.go and
     internal/domain/types.go whenever a route or payload shape changes.
   license:
-    name: Apache-2.0
+    name: Elastic License 2.0
+    url: https://www.elastic.co/licensing/elastic-license
 
 servers:
   - url: http://localhost:8080

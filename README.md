@@ -131,4 +131,4 @@ go test ./... -race
 
 ## License
 
-Not yet finalized. See [ARCHITECTURE.md](ARCHITECTURE.md#6-open-core-boundary-what-ships-where) for the intended open-core split between the OSS core and the commercial control plane.
+[Elastic License 2.0](LICENSE). Free to self-host, modify, and use commercially within your own organization. The one restriction: you may not offer ABAXUS to third parties as a hosted or managed service. See [ARCHITECTURE.md](ARCHITECTURE.md#6-open-core-boundary-what-ships-where) for the open-core split between the OSS core and the commercial control plane.
