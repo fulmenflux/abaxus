@@ -20,11 +20,12 @@ import (
 // adyenProvider implements Provider and SessionProvider using the Adyen
 // Checkout API. Each instance is scoped to one set of credentials.
 type adyenProvider struct {
-	apiKey          string
-	merchantAccount string
-	checkoutBaseURL string // e.g. https://checkout-test.adyen.com/v71
-	clientKey       string // browser-side key for the Drop-in, echoed back in SessionResult
-	environment     string // "test" | "live" — also selects the recurring-API base URL
+	apiKey           string
+	merchantAccount  string
+	checkoutBaseURL  string // e.g. https://checkout-test.adyen.com/v71
+	recurringBaseURL string // e.g. https://pal-test.adyen.com/pal/servlet/Recurring/v68
+	clientKey        string // browser-side key for the Drop-in, echoed back in SessionResult
+	environment      string // "test" | "live"
 }
 
 var (
@@ -45,15 +46,20 @@ func newAdyenFromSettings(rawSettings json.RawMessage) (Provider, error) {
 
 func newAdyen(creds domain.AdyenCredentials) *adyenProvider {
 	base := "https://checkout-test.adyen.com/v71"
-	if creds.Environment == "live" && creds.LiveURLPrefix != "" {
-		base = fmt.Sprintf("https://%s-checkout-live.adyenpayments.com/checkout/v71", creds.LiveURLPrefix)
+	recurringBase := "https://pal-test.adyen.com/pal/servlet/Recurring/v68"
+	if creds.Environment == "live" {
+		recurringBase = "https://pal-live.adyen.com/pal/servlet/Recurring/v68"
+		if creds.LiveURLPrefix != "" {
+			base = fmt.Sprintf("https://%s-checkout-live.adyenpayments.com/checkout/v71", creds.LiveURLPrefix)
+		}
 	}
 	return &adyenProvider{
-		apiKey:          creds.APIKey,
-		merchantAccount: creds.MerchantAccount,
-		checkoutBaseURL: base,
-		clientKey:       creds.ClientKey,
-		environment:     creds.Environment,
+		apiKey:           creds.APIKey,
+		merchantAccount:  creds.MerchantAccount,
+		checkoutBaseURL:  base,
+		recurringBaseURL: recurringBase,
+		clientKey:        creds.ClientKey,
+		environment:      creds.Environment,
 	}
 }
 
@@ -154,11 +160,6 @@ func (p *adyenProvider) CreateSession(_ context.Context, params SessionParams) (
 // FetchStoredMethod calls Adyen's listRecurringDetails endpoint and returns
 // the most recently created stored card for the given shopper reference.
 func (p *adyenProvider) FetchStoredMethod(_ context.Context, shopperReference string) (StoredMethod, error) {
-	recurringBase := "https://pal-test.adyen.com/pal/servlet/Recurring/v68"
-	if p.environment == "live" {
-		recurringBase = "https://pal-live.adyen.com/pal/servlet/Recurring/v68"
-	}
-
 	body := map[string]any{
 		"merchantAccount":  p.merchantAccount,
 		"shopperReference": shopperReference,
@@ -180,7 +181,7 @@ func (p *adyenProvider) FetchStoredMethod(_ context.Context, shopperReference st
 			} `json:"recurringDetail"`
 		} `json:"details"`
 	}
-	if err := adyenPost(p.apiKey, recurringBase+"/listRecurringDetails", body, &resp); err != nil {
+	if err := adyenPost(p.apiKey, p.recurringBaseURL+"/listRecurringDetails", body, &resp); err != nil {
 		return StoredMethod{}, fmt.Errorf("adyen list stored methods: %w", err)
 	}
 	if len(resp.Details) == 0 {
