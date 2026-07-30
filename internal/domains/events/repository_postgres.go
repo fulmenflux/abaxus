@@ -70,11 +70,11 @@ func (r *eventRepository) InvalidateUsageAggregates(ctx context.Context, custome
 }
 
 func (r *eventRepository) List(ctx context.Context, f ListFilter) ([]domain.Event, error) {
-	return r.store.ListEvents(ctx, eventstore.ListFilter(f))
+	return r.store.ListEvents(ctx, f)
 }
 
 func (r *eventRepository) Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error) {
-	return r.store.Histogram(ctx, eventstore.HistogramFilter(f))
+	return r.store.Histogram(ctx, f)
 }
 
 func (r *eventRepository) GetMetricPolicy(ctx context.Context, projectID, metricKey string) (int, string, string, error) {

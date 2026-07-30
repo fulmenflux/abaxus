@@ -52,7 +52,7 @@ func (r *postgresSettingsRepository) List(ctx context.Context) ([]domain.Setting
 	q := `SELECT section_name, section_order, page_name, page_order, settings, updated_at FROM settings`
 	var args []any
 	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
-		q += fmt.Sprintf(` WHERE project_id = $1`)
+		q += ` WHERE project_id = $1`
 		args = append(args, pid)
 	}
 	q += ` ORDER BY section_order ASC, page_order ASC`

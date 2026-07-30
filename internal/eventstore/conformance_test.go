@@ -36,8 +36,7 @@ func startPostgresContainer(t *testing.T, image string) *pgxpool.Pool {
 	t.Helper()
 	ctx := context.Background()
 
-	pgCtr, err := postgres.RunContainer(ctx,
-		testcontainers.WithImage(image),
+	pgCtr, err := postgres.Run(ctx, image,
 		postgres.WithDatabase("abaxus_conformance"),
 		postgres.WithUsername("abaxus"),
 		postgres.WithPassword("abaxus"),

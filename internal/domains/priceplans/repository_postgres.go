@@ -3,7 +3,6 @@ package priceplans
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
@@ -68,7 +67,7 @@ func (r *postgresPricePlanRepository) ListLatest(ctx context.Context) ([]domain.
 	 FROM price_plans`
 	var args []any
 	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
-		q += fmt.Sprintf(` WHERE project_id = $1`)
+		q += ` WHERE project_id = $1`
 		args = append(args, pid)
 	}
 	q += ` ORDER BY id, created_at DESC`

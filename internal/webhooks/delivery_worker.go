@@ -101,7 +101,7 @@ func (w *DeliveryWorker) deliver(ctx context.Context, c DeliveryClaim) {
 		w.fail(ctx, c, err.Error())
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {

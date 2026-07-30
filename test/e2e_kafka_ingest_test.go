@@ -72,8 +72,7 @@ func (s *KafkaIngestSuite) SetupSuite() {
 
 	// ── 1. Postgres container ─────────────────────────────────────────────────
 
-	pgCtr, err := postgres.RunContainer(s.ctx,
-		testcontainers.WithImage("postgres:16-alpine"),
+	pgCtr, err := postgres.Run(s.ctx, "postgres:16-alpine",
 		postgres.WithDatabase("abaxus_kafka_e2e"),
 		postgres.WithUsername("abaxus"),
 		postgres.WithPassword("abaxus"),

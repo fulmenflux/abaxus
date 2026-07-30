@@ -22,8 +22,7 @@ func setupPartitionTestDB(t *testing.T) (*pgxpool.Pool, context.Context) {
 	t.Helper()
 	ctx := context.Background()
 
-	pgCtr, err := postgres.RunContainer(ctx,
-		testcontainers.WithImage("postgres:16-alpine"),
+	pgCtr, err := postgres.Run(ctx, "postgres:16-alpine",
 		postgres.WithDatabase("abaxus_pgq_test"),
 		postgres.WithUsername("abaxus"),
 		postgres.WithPassword("abaxus"),

@@ -202,8 +202,8 @@ func (p *adyenProvider) FetchStoredMethod(_ context.Context, shopperReference st
 	}
 
 	var expMonth, expYear int
-	fmt.Sscanf(d.Card.ExpiryMonth, "%d", &expMonth)
-	fmt.Sscanf(d.Card.ExpiryYear, "%d", &expYear)
+	_, _ = fmt.Sscanf(d.Card.ExpiryMonth, "%d", &expMonth)
+	_, _ = fmt.Sscanf(d.Card.ExpiryYear, "%d", &expYear)
 
 	return StoredMethod{
 		ProviderMethodReference: d.RecurringDetailReference,
@@ -232,7 +232,7 @@ func adyenPost(apiKey, url string, body any, out any) error {
 	if err != nil {
 		return fmt.Errorf("do request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {

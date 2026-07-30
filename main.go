@@ -126,7 +126,11 @@ func main() {
 		eventQueue = queue.NewPostgres(pool)
 		logger.Info().Msg("using postgres event queue")
 	}
-	defer eventQueue.Close()
+	defer func() {
+		if err := eventQueue.Close(); err != nil {
+			logger.Error().Err(err).Msg("event queue close failed")
+		}
+	}()
 
 	// ── External ingest subscriber ────────────────────────────────────────────
 	var ingestSubscriber queue.Subscriber
@@ -141,7 +145,11 @@ func main() {
 	default:
 		ingestSubscriber = queue.NewNoopSubscriber()
 	}
-	defer ingestSubscriber.Close()
+	defer func() {
+		if err := ingestSubscriber.Close(); err != nil {
+			logger.Error().Err(err).Msg("ingest subscriber close failed")
+		}
+	}()
 
 	// ── App container ─────────────────────────────────────────────────────────
 	app := &container.App{

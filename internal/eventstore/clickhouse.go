@@ -27,8 +27,8 @@ import (
 // The db field uses the standard library database/sql interface, satisfied by
 // the clickhouse-go/v2 driver (github.com/ClickHouse/clickhouse-go/v2).
 type ClickhouseStore struct {
-	db   *sql.DB        // ClickHouse connection (clickhouse-go/v2)
-	meta EventStore     // companion store for idempotency + aggregates (Postgres)
+	db   *sql.DB    // ClickHouse connection (clickhouse-go/v2)
+	meta EventStore // companion store for idempotency + aggregates (Postgres)
 }
 
 // NewClickhouse returns a ClickhouseStore.
@@ -143,7 +143,7 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse list events: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var evts []domain.Event
 	for rows.Next() {
@@ -191,7 +191,7 @@ func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]d
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse histogram: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var buckets []domain.HistogramBucket
 	for rows.Next() {
