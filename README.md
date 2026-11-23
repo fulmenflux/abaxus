@@ -119,7 +119,7 @@ make sdk-gen        # Go, TypeScript, and Python clients into sdks/
 
 ## Architecture
 
-Postgres-only single-binary runtime, `event_time` metering with clock-skew and late-event policy, unbounded idempotency, hash-chained audit ledger, CloudEvents as the canonical envelope, and the open-core boundary — every decision is recorded as an ADR in [ARCHITECTURE.md](ARCHITECTURE.md).
+Postgres-only single-binary runtime, `event_time` metering with clock-skew and late-event policy, exactly-once event counting (see [docs/ingest.md](docs/ingest.md)), hash-chained audit ledger, CloudEvents as the canonical envelope, and the open-core boundary — every decision is recorded as an ADR in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Development
 

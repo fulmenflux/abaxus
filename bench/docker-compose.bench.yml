@@ -1,0 +1,79 @@
+# Reproducible benchmark stack: ABAXUS + a tuned PostgreSQL, with fixed CPU and
+# memory limits so numbers can be compared between runs and between engines.
+#
+#   make bench-up        start the stack
+#   make bench-run       run scenarios against it
+#   make bench-down      stop it (PostgreSQL data lives on tmpfs, so it is discarded)
+#
+# Ports are offset (18080, 15432) so it can run next to a normal dev stack.
+# Run the generator on another machine, or pin it to other cores, when you
+# publish numbers: on a shared host it competes with the containers.
+
+name: abaxus-bench
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: billing
+      POSTGRES_USER: billing
+      POSTGRES_PASSWORD: billing
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=6GB
+      - -c
+      - max_connections=200
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - wal_compression=on
+      - -c
+      - synchronous_commit=${BENCH_SYNC_COMMIT:-on}
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+    cpus: 4
+    # The data directory lives on tmpfs (no disk noise in the numbers), and tmpfs
+    # counts against the memory limit, so the limit must exceed the data size
+    # plus shared_buffers. Reset between runs with `abaxus-bench -reset`.
+    mem_limit: 14g
+    ports:
+      - "15432:5432"
+    tmpfs:
+      - /var/lib/postgresql/data:size=8g
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U billing"]
+      interval: 3s
+      retries: 20
+
+  api:
+    build:
+      # Point BENCH_BUILD_CONTEXT at another checkout to benchmark another version
+      # with the same stack and the same generator.
+      context: ${BENCH_BUILD_CONTEXT:-..}
+    environment:
+      DATABASE_URL: postgres://billing:billing@db:5432/billing?sslmode=disable
+      API_MASTER_KEY: master_dev_key_change_me
+      ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000001"
+      PORT: "8080"
+      LOG_LEVEL: warn
+      MAX_BATCH_SIZE: "1000"
+      # Tunables swept by bench/README.md; override from the shell, e.g.
+      #   INGEST_FLUSHERS=8 docker compose -f bench/docker-compose.bench.yml up -d api
+      INGEST_MODE: ${INGEST_MODE:-auto}
+      INGEST_FLUSHERS: ${INGEST_FLUSHERS:-4}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_BATCH_SIZE: ${WORKER_BATCH_SIZE:-500}
+    cpus: 4
+    mem_limit: 4g
+    ports:
+      - "18080:8080"
+    depends_on:
+      db:
+        condition: service_healthy

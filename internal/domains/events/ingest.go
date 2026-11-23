@@ -1,0 +1,184 @@
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/abaxus/abaxus-api/internal/config"
+	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/gofiber/fiber/v2"
+)
+
+// result is the per-event outcome of the ingest pipeline.
+type result struct {
+	eventID string
+	status  string
+	err     *domain.APIError
+}
+
+func (s *eventService) Ingest(ctx context.Context, input domain.EventInput) (string, string, error) {
+	r := s.ingestMany(ctx, []domain.EventInput{input})[0]
+	if r.err != nil {
+		return "", "", r.err
+	}
+	return r.eventID, r.status, nil
+}
+
+func (s *eventService) IngestBatch(ctx context.Context, inputs []domain.EventInput) ([]domain.BatchItemResult, error) {
+	rs := s.ingestMany(ctx, inputs)
+	out := make([]domain.BatchItemResult, len(rs))
+	for i, r := range rs {
+		switch {
+		case r.err != nil:
+			status := fiber.StatusInternalServerError
+			switch r.err.Code {
+			case "VALIDATION_ERROR":
+				status = fiber.StatusBadRequest
+			case "IDEMPOTENCY_CONFLICT":
+				status = fiber.StatusConflict
+			}
+			out[i] = domain.BatchItemResult{Index: i, Status: status, Error: r.err}
+		default:
+			out[i] = domain.BatchItemResult{
+				Index:       i,
+				Status:      fiber.StatusAccepted,
+				EventID:     r.eventID,
+				Idempotent:  r.status == StatusIdempotent,
+				Quarantined: r.status == StatusQuarantined,
+			}
+		}
+	}
+	return out, nil
+}
+
+// ingestMany is the one ingest pipeline behind the single and batch endpoints:
+//
+//  1. validate, then apply metric policy (clock skew, horizon, late events);
+//  2. hand what remains to the sink in ONE call, which either stores and counts
+//     it (direct mode) or durably queues it for the worker (queued mode).
+//
+// Two events racing with the same identity both reach the sink; exactly one is
+// counted, because the key claim is the single arbiter wherever it happens.
+func (s *eventService) ingestMany(ctx context.Context, inputs []domain.EventInput) []result {
+	out := make([]result, len(inputs))
+	projectID := projectIDFrom(ctx)
+	now := s.now()
+
+	var (
+		evts []domain.Event
+		idx  []int // evts[k] came from inputs[idx[k]]
+	)
+	for i, input := range inputs {
+		evt, apiErr := validateInput(input, projectID, now)
+		if apiErr != nil {
+			out[i] = result{err: apiErr}
+			continue
+		}
+		pol, err := s.policies.get(ctx, projectID, evt.Type)
+		if err != nil {
+			out[i] = result{err: &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to load metric policy"}}
+			continue
+		}
+		if apiErr := s.applyPolicy(ctx, evt, pol, now, &out[i]); apiErr != nil {
+			out[i] = result{err: apiErr}
+			continue
+		}
+		if out[i].status != "" { // handled by policy (quarantined)
+			continue
+		}
+		evts = append(evts, *evt)
+		idx = append(idx, i)
+	}
+	if len(evts) == 0 {
+		return out
+	}
+
+	outcomes, err := s.sink.submit(ctx, evts)
+	if err != nil {
+		for _, i := range idx {
+			out[i] = result{err: &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to store event"}}
+		}
+		return out
+	}
+	for k, i := range idx {
+		o := outcomes[k]
+		switch o.status {
+		case StatusConflict:
+			out[i] = result{err: conflictError(evts[k].ID)}
+			s.count(evts[k].Type, StatusConflict)
+		case StatusIdempotent:
+			out[i] = result{eventID: o.eventID, status: StatusIdempotent}
+			s.metrics.EventsDeduped.Inc()
+		default:
+			out[i] = result{eventID: o.eventID, status: StatusAccepted}
+			s.count(evts[k].Type, StatusAccepted)
+		}
+	}
+	return out
+}
+
+// applyPolicy enforces the metric's clock-skew, horizon and late-event rules.
+// It returns a validation error to reject the event, or sets res.status to
+// StatusQuarantined after setting the event aside. It may set the aggregation
+// period override for route_to_next_period.
+func (s *eventService) applyPolicy(ctx context.Context, evt *domain.Event, pol metricPolicy, now time.Time, res *result) *domain.APIError {
+	if pol.kind == config.MetricKindOutcome {
+		var outcome domain.OutcomePayload
+		if err := json.Unmarshal(evt.Data.Properties, &outcome); err != nil || outcome.OutcomeType == "" {
+			return &domain.APIError{Code: "VALIDATION_ERROR",
+				Message: "properties.outcome_type is required for outcome-kind metrics", Field: "data.properties.outcome_type"}
+		}
+	}
+
+	if evt.Time.After(now.Add(time.Duration(pol.clockSkewSeconds) * time.Second)) {
+		return &domain.APIError{Code: "VALIDATION_ERROR",
+			Message: fmt.Sprintf("time is more than %ds ahead of server time (clock-skew tolerance exceeded)", pol.clockSkewSeconds),
+			Field:   "time"}
+	}
+
+	// Closed-period guard: idempotency keys are kept for the horizon, so an
+	// event older than that could be a replay whose key was already purged.
+	// Setting it aside, whatever the metric's late-event policy, is what keeps
+	// "counted at most once" true beyond the horizon.
+	if s.horizonDays > 0 && evt.Time.Before(now.AddDate(0, 0, -s.horizonDays)) {
+		return s.quarantine(ctx, evt, res, fmt.Sprintf("event is older than the idempotency horizon (%d days)", s.horizonDays))
+	}
+
+	if isLatePeriod(evt.Time, now) {
+		switch pol.lateEventPolicy {
+		case config.LateEventReject:
+			return &domain.APIError{Code: "VALIDATION_ERROR",
+				Message: "event's billing period has closed and late_event_policy is reject", Field: "time"}
+		case config.LateEventQuarantine:
+			return s.quarantine(ctx, evt, res, "late event; late_event_policy=quarantine")
+		case config.LateEventRouteToNextPeriod:
+			start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+			evt.AggregationPeriodOverride = &start
+		default: // accept_into_open_period: aggregates into its own reopened period.
+		}
+	}
+	return nil
+}
+
+func (s *eventService) quarantine(ctx context.Context, evt *domain.Event, res *result, reason string) *domain.APIError {
+	if err := s.repo.QuarantineEvent(ctx, *evt, reason); err != nil {
+		return &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to quarantine event"}
+	}
+	s.count(evt.Type, StatusQuarantined)
+	*res = result{eventID: evt.ID, status: StatusQuarantined}
+	return nil
+}
+
+func (s *eventService) count(metric, status string) {
+	s.metrics.EventsIngested.WithLabelValues(metric, status).Inc()
+}
+
+// isLatePeriod reports whether eventTime falls in a calendar month earlier
+// than now's, i.e. the event's billing period has already closed (ADR-002).
+func isLatePeriod(eventTime, now time.Time) bool {
+	eventPeriodStart := time.Date(eventTime.Year(), eventTime.Month(), 1, 0, 0, 0, 0, time.UTC)
+	currentPeriodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	return eventPeriodStart.Before(currentPeriodStart)
+}

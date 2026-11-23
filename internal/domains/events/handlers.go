@@ -25,10 +25,8 @@ type Handler struct {
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
-	repo := NewRepository(app.EventStore, app.Queue, app.DB)
-	svc := newEventService(repo, app.Metrics)
 	return &Handler{
-		svc:          svc,
+		svc:          NewService(app),
 		log:          app.Log,
 		metrics:      app.Metrics,
 		maxBatchSize: app.Cfg.Events.MaxBatchSize,
@@ -41,12 +39,15 @@ func (h *Handler) Ingest(c *fiber.Ctx) error {
 	if !apperr.ReadJSON(c, &input) {
 		return nil
 	}
-	eventID, ingestStatus, err := h.svc.Ingest(c.UserContext(), input, SourceREST)
+	eventID, ingestStatus, err := h.svc.Ingest(c.UserContext(), input)
 	if err != nil {
 		if apiErr, ok := err.(*domain.APIError); ok {
 			status := fiber.StatusInternalServerError
-			if apiErr.Code == "VALIDATION_ERROR" {
+			switch apiErr.Code {
+			case "VALIDATION_ERROR":
 				status = fiber.StatusBadRequest
+			case "IDEMPOTENCY_CONFLICT":
+				status = fiber.StatusConflict
 			}
 			return c.Status(status).JSON(domain.APIErrorResponse{Error: *apiErr})
 		}
@@ -78,7 +79,7 @@ func (h *Handler) IngestBatch(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
 			fmt.Sprintf("Batch exceeds max size of %d events", h.maxBatchSize), "events")
 	}
-	results, _ := h.svc.IngestBatch(c.UserContext(), batch.Events, SourceBatch)
+	results, _ := h.svc.IngestBatch(c.UserContext(), batch.Events)
 	return apperr.WriteJSON(c, fiber.StatusMultiStatus, domain.BatchResponse{Results: results})
 }
 

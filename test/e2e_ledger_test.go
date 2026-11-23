@@ -76,9 +76,15 @@ func (s *E2ESuite) TestUsageLedgerInterface() {
 	})
 
 	s.Run("AuditTrail and ListAuditLogs return the metric.created entry", func() {
-		trail, err := core.AuditTrail(s.ctx, "metric", "ledger_test_metric")
-		require.NoError(t, err)
-		require.NotEmpty(t, trail)
+		// The audit writer flushes asynchronously (every 500ms). The test used to
+		// pass only because ingest took long enough to let it flush; ingest is now
+		// synchronous, so wait for the entry instead of relying on timing.
+		var trail []domain.AuditLog
+		require.Eventually(t, func() bool {
+			var err error
+			trail, err = core.AuditTrail(s.ctx, "metric", "ledger_test_metric")
+			return err == nil && len(trail) > 0
+		}, 5*time.Second, 50*time.Millisecond, "metric.created audit entry never appeared")
 		assert.Equal(t, "metric.created", trail[0].EventType)
 
 		logs, err := core.ListAuditLogs(s.ctx, auditlogs.AuditLogFilter{EntityType: "metric", EntityID: "ledger_test_metric", Limit: 10})

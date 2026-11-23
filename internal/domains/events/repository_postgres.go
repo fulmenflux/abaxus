@@ -2,11 +2,9 @@ package events
 
 import (
 	"context"
-	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/eventstore"
-	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/abaxus/abaxus-api/internal/queue"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -31,42 +29,78 @@ func NewRepository(store eventstore.EventStore, q queue.Queue, db *pgxpool.Pool)
 	return &eventRepository{store: store, queue: q, db: db}
 }
 
-// NewPostgresRepository is kept for call-sites that were created before the
-// EventStore abstraction. It is a thin shim and will be removed once all
-// callers are migrated to NewRepository.
-//
-// Deprecated: inject an EventStore via the application container instead.
-func NewPostgresRepository(store eventstore.EventStore, q queue.Queue, db *pgxpool.Pool) EventRepository {
-	return NewRepository(store, q, db)
+func (r *eventRepository) LookupKeys(ctx context.Context, refs []eventstore.KeyRef) (map[eventstore.KeyRef]eventstore.KeyInfo, error) {
+	if kl, ok := r.store.(eventstore.KeyLookup); ok {
+		return kl.LookupKeys(ctx, refs)
+	}
+	// Stores without a set-based lookup (ClickHouse) answer per event.
+	out := make(map[eventstore.KeyRef]eventstore.KeyInfo, len(refs))
+	for _, ref := range refs {
+		found, id, err := r.store.CheckIdempotency(ctx, ref.ProjectID, eventstore.KeyHash(ref.Source, ref.ID))
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			out[ref] = eventstore.KeyInfo{EventID: id}
+		}
+	}
+	return out, nil
 }
 
-// idempotencyHash derives the dedup key hash from the CloudEvents identity
-// pair. Per ADR-003/ADR-005, (source, id) — not id alone — is the unit of
-// identity; project scoping is handled separately by the caller (project_id
-// is a plain column, not part of the hash, so it stays queryable/indexable).
-func idempotencyHash(source, id string) string {
-	return idgen.HashKey(source + "\x1f" + id)
+func (r *eventRepository) Enqueue(ctx context.Context, items []queue.Item) error {
+	return r.queue.PublishBatch(ctx, items)
 }
 
-func (r *eventRepository) CheckIdempotency(ctx context.Context, projectID, source, id string) (bool, string, error) {
-	return r.store.CheckIdempotency(ctx, projectID, idempotencyHash(source, id))
+func (r *eventRepository) WriteDirect(ctx context.Context, evts []domain.Event, mode eventstore.WriteMode) (eventstore.WriteResult, error) {
+	bw, ok := r.store.(eventstore.BatchWriter)
+	if !ok {
+		return r.writeDirectLegacy(ctx, evts, mode)
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return eventstore.WriteResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	res, err := bw.WriteBatch(ctx, tx, evts, mode)
+	if err != nil {
+		return res, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return res, err
+	}
+	return res, nil
 }
 
-func (r *eventRepository) StoreIdempotencyKey(ctx context.Context, projectID, source, id, eventID string) error {
-	return r.store.StoreIdempotencyKey(ctx, projectID, idempotencyHash(source, id), eventID)
-}
-
-func (r *eventRepository) EnqueueEvent(ctx context.Context, eventID string, payload []byte) error {
-	return r.queue.Publish(ctx, eventID, payload)
-}
-
-func (r *eventRepository) IngestEventDirect(ctx context.Context, evt domain.Event) error {
-	_, err := r.store.Ingest(ctx, evt)
-	return err
-}
-
-func (r *eventRepository) InvalidateUsageAggregates(ctx context.Context, customerID, metricKey string, periodStart time.Time) error {
-	return r.store.InvalidateAggregates(ctx, customerID, metricKey, periodStart)
+// writeDirectLegacy serves stores that cannot join a Postgres transaction. It
+// keeps the older check-then-write behaviour, so it does NOT give the
+// concurrent-duplicate guarantee of WriteBatch; documented for those backends.
+func (r *eventRepository) writeDirectLegacy(ctx context.Context, evts []domain.Event, mode eventstore.WriteMode) (eventstore.WriteResult, error) {
+	res := eventstore.WriteResult{Outcomes: make([]eventstore.Outcome, len(evts))}
+	for i, e := range evts {
+		hash := eventstore.KeyHash(e.Source, e.ID)
+		found, _, err := r.store.CheckIdempotency(ctx, e.ProjectID, hash)
+		if err != nil {
+			return res, err
+		}
+		if found {
+			res.Outcomes[i] = eventstore.OutcomeDuplicate
+			res.Duplicates++
+			continue
+		}
+		if _, err := r.store.Ingest(ctx, e); err != nil {
+			return res, err
+		}
+		if err := r.store.StoreIdempotencyKey(ctx, e.ProjectID, hash, e.ID); err != nil {
+			return res, err
+		}
+		res.Inserted++
+		if mode == eventstore.WriteBackfill {
+			if err := r.store.InvalidateAggregates(ctx, e.Subject, e.Type, eventstore.PeriodStart(e)); err != nil {
+				return res, err
+			}
+		}
+	}
+	return res, nil
 }
 
 func (r *eventRepository) List(ctx context.Context, f ListFilter) ([]domain.Event, error) {

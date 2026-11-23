@@ -15,7 +15,12 @@ data:
       cors_origins: {{ .Values.config.server.corsOrigins | quote }}
     events:
       max_batch_size: {{ .Values.config.events.maxBatchSize }}
-      dedup_window_hours: {{ .Values.config.events.dedupWindowHours }}
+      idempotency_horizon_days: {{ .Values.config.events.idempotencyHorizonDays }}
+      ingest_mode: {{ .Values.config.events.ingestMode | quote }}
+      ingest_flushers: {{ .Values.config.events.ingestFlushers }}
+      worker_concurrency: {{ .Values.config.events.workerConcurrency }}
+      worker_batch_size: {{ .Values.config.events.workerBatchSize }}
+      worker_max_attempts: {{ .Values.config.events.workerMaxAttempts }}
       retention_months: {{ .Values.config.events.retentionMonths }}
       store:
         backend: {{ .Values.config.events.store.backend | quote }}

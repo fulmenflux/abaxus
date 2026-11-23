@@ -83,10 +83,6 @@ CREATE TABLE IF NOT EXISTS events (
     project_id      TEXT NOT NULL DEFAULT 'proj_default',
     UNIQUE (project_id, source, id)
 );
-CREATE INDEX IF NOT EXISTS idx_events_subject_type ON events (subject, type, event_time);
-CREATE INDEX IF NOT EXISTS idx_events_subscription ON events (subscription_id, type, event_time);
-CREATE INDEX IF NOT EXISTS idx_events_time ON events (event_time);
-CREATE INDEX IF NOT EXISTS idx_events_properties_gin ON events USING GIN (properties);
 
 -- ADR-008: monthly RANGE partitioning of events on event_time — the concrete
 -- mitigation for the Postgres scale ceiling. One-time transition, guarded via
@@ -403,7 +399,6 @@ ALTER TABLE settings             ADD COLUMN IF NOT EXISTS project_id TEXT NOT NU
 -- audit_logs.project_id/index are added further down, after audit_logs is created
 -- (this migration previously referenced audit_logs here before its CREATE TABLE
 -- ran, which fails on a fresh database — fixed as part of the ADR-005 migration).
-CREATE INDEX IF NOT EXISTS idx_events_project          ON events (project_id, subject, type, event_time);
 CREATE INDEX IF NOT EXISTS idx_usage_agg_project       ON usage_aggregates (project_id, customer_id, metric_key, period_start);
 CREATE INDEX IF NOT EXISTS idx_customers_project       ON customers (project_id, status);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_project   ON subscriptions (project_id, customer_id);
@@ -509,6 +504,65 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due ON webhook_deliveries (status, next_attempt_at) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_sub ON webhook_deliveries (subscription_id, id DESC);
+-- ── Idempotency authority and reliable queue (docs: knowledge/03, section 5) ──
+-- The (project_id, key_hash) primary key is the single arbiter of whether an
+-- event is new. payload_hash lets a reused id carrying different content be
+-- reported as a conflict instead of being silently dropped; event_time is kept
+-- so the purge job and the closed-period guard can reason about key age.
+ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS payload_hash TEXT;
+ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS event_time   TIMESTAMPTZ;
+
+-- Queue rows are claimed and removed inside the worker's transaction, so a
+-- crash rolls them back to pending instead of leaving them 'processing'. A
+-- failing message is retried (attempts) and finally marked dead, never
+-- silently dropped.
+ALTER TABLE event_queue ADD COLUMN IF NOT EXISTS attempts   INT  NOT NULL DEFAULT 0;
+ALTER TABLE event_queue ADD COLUMN IF NOT EXISTS last_error TEXT;
+
+-- Events that reused an id with different content. The original event is kept;
+-- this table is the evidence for the 409 reported to the producer.
+CREATE TABLE IF NOT EXISTS ingest_anomalies (
+    id                BIGSERIAL PRIMARY KEY,
+    project_id        TEXT NOT NULL,
+    source            TEXT NOT NULL,
+    event_id          TEXT NOT NULL,
+    kind              TEXT NOT NULL,              -- payload_conflict
+    existing_hash     TEXT,
+    incoming_hash     TEXT,
+    payload           JSONB NOT NULL,
+    detected_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_anomalies_project ON ingest_anomalies (project_id, detected_at DESC);
+
+-- A GIN index on events.properties was removed. No query uses it: the only
+-- filter on properties is properties->>'outcome_type' = $1, which a default
+-- jsonb GIN index cannot serve, and it cost 12-20% of ingest throughput on
+-- events that carry dimensions (measured, see bench/README.md). Outcome
+-- listings use this partial expression index instead, which only outcome
+-- events pay for.
+DROP INDEX IF EXISTS idx_events_properties_gin;
+
+-- Index set of the partitioned events table. Deterministic on every install
+-- (the earlier CREATE INDEX statements ran against the table that is replaced
+-- by partitioning, so a fresh install had no (subject, type, event_time) index
+-- until its second start).
+--
+--   idx_events_subject_type  the exact-usage query WHERE subject AND type AND
+--                            event_time range, used by invoicing and verify.
+--                            Measured at 5M events: 4 ms with it, 144 ms
+--                            without (a scan that grows with the whole table).
+--   dropped: idx_events_project (project_id, subject, type, event_time) is
+--            covered by idx_events_subject_type for every query the code runs
+--            (project is a cheap filter on one customer's rows), and
+--            idx_events_time / idx_events_subscription serve no hot query.
+--            Fewer indexes is faster ingest: dropping idx_events_project alone
+--            raised batch ingest 7-10% in bench/README.md.
+CREATE INDEX IF NOT EXISTS idx_events_subject_type ON events (subject, type, event_time);
+DROP INDEX IF EXISTS idx_events_project;
+DROP INDEX IF EXISTS idx_events_time;
+DROP INDEX IF EXISTS idx_events_subscription;
+CREATE INDEX IF NOT EXISTS idx_events_outcome_type ON events ((properties->>'outcome_type'), event_time)
+    WHERE (properties->>'outcome_type') IS NOT NULL;
 `
 
 // Run executes all DDL migrations idempotently.

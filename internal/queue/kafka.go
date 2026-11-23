@@ -85,6 +85,18 @@ func (q *kafkaQueue) Publish(ctx context.Context, eventID string, payload []byte
 	})
 }
 
+// PublishBatch writes all items in one produce call.
+func (q *kafkaQueue) PublishBatch(ctx context.Context, items []Item) error {
+	if len(items) == 0 {
+		return nil
+	}
+	msgs := make([]kafka.Message, len(items))
+	for i, it := range items {
+		msgs[i] = kafka.Message{Key: []byte(it.EventID), Value: it.Payload}
+	}
+	return q.writer.WriteMessages(ctx, msgs...)
+}
+
 // ConsumeBatch fetches up to n messages. Each fetch uses a 200 ms deadline so
 // the worker loop stays responsive when the topic is idle. Returns early (with
 // fewer than n messages) when the topic is drained or the parent ctx is done.

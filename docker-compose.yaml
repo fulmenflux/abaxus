@@ -10,7 +10,7 @@ services:
       PORT: "8080"
       LOG_LEVEL: info
       MAX_BATCH_SIZE: "1000"
-      DEDUP_WINDOW_HOURS: "24"
+      IDEMPOTENCY_HORIZON_DAYS: "400"
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
     depends_on:
       db:
