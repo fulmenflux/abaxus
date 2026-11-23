@@ -96,7 +96,7 @@ func NewCore(app *container.App) *Core {
 	return &Core{
 		usageRepo: usage.NewPostgresRepository(app.DB),
 		db:        app.DB,
-		eventSvc:  events.NewEventService(events.NewRepository(app.EventStore, app.Queue, app.DB), app.Metrics),
+		eventSvc:  events.NewService(app),
 		auditRepo: auditlogs.NewPostgresRepository(app.DB),
 		webhooks:  app.Webhooks,
 	}

@@ -59,7 +59,13 @@ paths:
     post:
       tags: [Events]
       summary: Ingest a single event
-      description: Publishable-or-secret key. source is server-assigned ("/ingest/rest").
+      description: |
+        Publishable-or-secret key. An event is identified by (project, source, id);
+        `source` defaults to `default` when omitted, so the same event sent through
+        this endpoint, the batch endpoint, backfill or Kafka is one event. Retrying
+        an event with the same content is safe and counted once. Reusing an `id`
+        with different content returns 409 and keeps the original.
+      x-ingest-semantics: "docs/ingest.md"
       requestBody:
         required: true
         content:
@@ -77,6 +83,11 @@ paths:
                   idempotent: { type: boolean }
                   quarantined: { type: boolean }
         "400": { $ref: "#/components/responses/ValidationError" }
+        "409":
+          description: The id was already used with different content (code IDEMPOTENCY_CONFLICT). The original event is kept.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/APIErrorResponse" }
     get:
       tags: [Events]
       summary: List events (secret key only)
@@ -1158,9 +1169,10 @@ components:
 
     EventInput:
       type: object
-      description: CloudEvents v1.0 envelope. source is never caller-supplied.
+      description: CloudEvents v1.0 envelope.
       properties:
         id: { type: string, description: "Caller-assigned; unique per (source, id) within a project" }
+        source: { type: string, maxLength: 256, default: default, description: "CloudEvents source. Part of the event identity together with id. Defaults to `default`; the ingest endpoint is never part of the identity." }
         specversion: { type: string, default: "1.0" }
         type: { type: string, description: "The metric key" }
         subject: { type: string, description: "The customer_id" }
@@ -1195,6 +1207,7 @@ components:
         event_id: { type: string }
         idempotent: { type: boolean }
         quarantined: { type: boolean }
+        conflict: { type: boolean, description: "The id was already used with different content; the original event was kept" }
         error: { $ref: "#/components/schemas/APIError" }
 
     BatchResponse:

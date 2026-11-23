@@ -21,6 +21,11 @@ sdks/
 *.out
 coverage.html
 
+# Benchmark output
+bench/results/
+
 # OS
 .DS_Store
 Thumbs.db
+
+.playwright-mcp

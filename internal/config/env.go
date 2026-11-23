@@ -18,7 +18,9 @@ import (
 //	  LOG_LEVEL           → cfg.Server.LogLevel
 //	  CORS_ORIGINS        → cfg.Server.CORSOrigins
 //	  MAX_BATCH_SIZE      → cfg.Events.MaxBatchSize
-//	  DEDUP_WINDOW_HOURS  → cfg.Events.DedupWindowHours
+//	  DEDUP_WINDOW_HOURS  → cfg.Events.DedupWindowHours (deprecated, ignored)
+//	  IDEMPOTENCY_HORIZON_DAYS → cfg.Events.IdempotencyHorizonDays
+//	  WORKER_CONCURRENCY / WORKER_BATCH_SIZE / WORKER_MAX_ATTEMPTS → cfg.Events.Worker*
 //	  RETENTION_MONTHS    → cfg.Events.RetentionMonths
 //
 //	Event store
@@ -46,7 +48,13 @@ func applyEnv(cfg *Config) {
 	overrideStr(&cfg.Server.LogLevel, "LOG_LEVEL")
 	overrideStr(&cfg.Server.CORSOrigins, "CORS_ORIGINS")
 	overrideInt(&cfg.Events.MaxBatchSize, "MAX_BATCH_SIZE")
-	overrideInt(&cfg.Events.DedupWindowHours, "DEDUP_WINDOW_HOURS")
+	overrideInt(&cfg.Events.DedupWindowHours, "DEDUP_WINDOW_HOURS") // deprecated, ignored
+	overrideInt(&cfg.Events.IdempotencyHorizonDays, "IDEMPOTENCY_HORIZON_DAYS")
+	overrideStr(&cfg.Events.IngestMode, "INGEST_MODE")
+	overrideInt(&cfg.Events.IngestFlushers, "INGEST_FLUSHERS")
+	overrideInt(&cfg.Events.WorkerConcurrency, "WORKER_CONCURRENCY")
+	overrideInt(&cfg.Events.WorkerBatchSize, "WORKER_BATCH_SIZE")
+	overrideInt(&cfg.Events.WorkerMaxAttempts, "WORKER_MAX_ATTEMPTS")
 	overrideInt(&cfg.Events.RetentionMonths, "RETENTION_MONTHS")
 
 	// Event store.

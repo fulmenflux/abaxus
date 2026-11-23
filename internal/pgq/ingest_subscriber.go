@@ -38,10 +38,9 @@ type IngestSubscriberWorker struct {
 
 // NewIngestSubscriberWorker creates a worker from the application container.
 func NewIngestSubscriberWorker(app *container.App) *IngestSubscriberWorker {
-	repo := events.NewRepository(app.EventStore, app.Queue, app.DB)
 	return &IngestSubscriberWorker{
 		sub:     app.IngestSubscriber,
-		svc:     events.NewEventService(repo, app.Metrics),
+		svc:     events.NewService(app),
 		metrics: app.Metrics,
 		log:     app.Log,
 	}
@@ -80,7 +79,7 @@ func (w *IngestSubscriberWorker) handle(ctx context.Context, msg queue.IngestMes
 	)
 
 	for attempt := range ingestMaxRetries + 1 {
-		eventID, ingestStatus, ingestErr = w.svc.Ingest(ctx, input, events.SourceKafka)
+		eventID, ingestStatus, ingestErr = w.svc.Ingest(ctx, input)
 		if ingestErr == nil {
 			break
 		}

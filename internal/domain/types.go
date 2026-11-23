@@ -85,6 +85,10 @@ type APIKeyCreateResponse struct {
 
 // ── Events (CloudEvents v1.0 envelope — ADR-005) ─────────────────────────────
 
+// DefaultEventSource is the CloudEvents source applied when a producer sends
+// none. It is a constant, never derived from the endpoint.
+const DefaultEventSource = "default"
+
 // Event is the canonical internal event representation: a CloudEvents v1.0
 // envelope. Core attributes (id, source, specversion, type, subject, time)
 // are top-level; everything billing-specific lives in Data.
@@ -108,6 +112,14 @@ type Event struct {
 	ProjectID   string    `json:"project_id"`
 	Data        EventData `json:"data"`
 
+	// PayloadHash fingerprints the billing-relevant content of the event
+	// (type, subject, subscription, value and properties; not the time, which
+	// producers re-stamp on retry). The idempotency layer stores it with the key so a
+	// reused id carrying different content is reported as a conflict rather
+	// than silently dropped. Needs a real json tag: it travels with the event
+	// through the internal queue.
+	PayloadHash string `json:"payload_hash,omitempty"`
+
 	// AggregationPeriodOverride is set by the ingest path when the
 	// route_to_next_period late-event policy (ADR-002) reassigns which
 	// billing period this event aggregates into, without rewriting Time
@@ -127,10 +139,15 @@ type EventData struct {
 }
 
 // EventInput is the CloudEvents envelope accepted by the ingestion endpoints.
-// Source is intentionally absent: it is never caller-supplied, the server
-// sets it from the ingest channel (REST/batch/backfill/Kafka) per ADR-005.
+//
+// Source is the CloudEvents `source` attribute and, together with ID, the
+// idempotency identity of the event within a project. It is optional: when a
+// producer omits it the server uses DefaultEventSource, so the same id sent
+// through any endpoint (single, batch, backfill, Kafka) is the same event.
+// The ingest channel is deliberately NOT part of the identity.
 type EventInput struct {
 	ID          string    `json:"id"`
+	Source      string    `json:"source,omitempty"`
 	SpecVersion string    `json:"specversion,omitempty"`
 	Type        string    `json:"type"`
 	Subject     string    `json:"subject"`
@@ -143,12 +160,15 @@ type BatchEventInput struct {
 }
 
 type BatchItemResult struct {
-	Index       int       `json:"index"`
-	Status      int       `json:"status"`
-	EventID     string    `json:"event_id,omitempty"`
-	Idempotent  bool      `json:"idempotent,omitempty"`
-	Quarantined bool      `json:"quarantined,omitempty"`
-	Error       *APIError `json:"error,omitempty"`
+	Index       int    `json:"index"`
+	Status      int    `json:"status"`
+	EventID     string `json:"event_id,omitempty"`
+	Idempotent  bool   `json:"idempotent,omitempty"`
+	Quarantined bool   `json:"quarantined,omitempty"`
+	// Conflict is set when the id was already used with different content.
+	// The original event is kept; the new payload is recorded as an anomaly.
+	Conflict bool      `json:"conflict,omitempty"`
+	Error    *APIError `json:"error,omitempty"`
 }
 
 type BatchResponse struct {

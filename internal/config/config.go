@@ -32,7 +32,30 @@ const (
 	DefaultLogLevel         = "info"
 	DefaultMaxBatchSize     = 1000
 	DefaultMaxBatchBytes    = 5 * 1024 * 1024 // 5 MB
-	DefaultDedupWindowHours = 24
+	DefaultDedupWindowHours = 24              // Deprecated: replaced by DefaultIdempotencyHorizonDays.
+
+	// DefaultIdempotencyHorizonDays is how long an idempotency key is kept.
+	// Keys must outlive the period a customer can dispute or backfill, so the
+	// default is just over a year. Events older than the horizon are
+	// quarantined, which is what keeps dedup safe after keys are purged.
+	DefaultIdempotencyHorizonDays = 400
+
+	// DefaultWorkerConcurrency is the number of parallel queue consumers.
+	DefaultWorkerConcurrency = 4
+	// DefaultWorkerBatchSize is the events each consumer commits per transaction.
+	DefaultWorkerBatchSize = 500
+	// Ingest modes. "auto" stores events in the request when the queue and the
+	// store share a Postgres database, and queues them otherwise.
+	IngestModeAuto   = "auto"
+	IngestModeDirect = "direct"
+	IngestModeQueued = "queued"
+
+	// DefaultIngestFlushers is the number of parallel group-commit loops.
+	DefaultIngestFlushers = 4
+
+	// DefaultWorkerMaxAttempts is how often a message is retried before it is
+	// moved to the dead state and reported.
+	DefaultWorkerMaxAttempts = 5
 
 	APIKeyPrefixPublishable = "mbp_pub_"
 	APIKeyPrefixSecret      = "mbp_sec_"
@@ -181,10 +204,34 @@ type EventsConfig struct {
 	// MaxBatchSize is the maximum number of events accepted in a single
 	// batch ingest request. Defaults to 1000.
 	MaxBatchSize int `yaml:"max_batch_size"`
-	// DedupWindowHours is the sliding window (in hours) for idempotency key
-	// retention. Keys older than the window are purged by the cleanup worker.
-	// Defaults to 24.
+	// DedupWindowHours is ignored.
+	//
+	// Deprecated: a 24-hour dedup window silently double-bills late retries.
+	// Use IdempotencyHorizonDays. Kept so existing configuration still parses.
 	DedupWindowHours int `yaml:"dedup_window_hours"`
+
+	// IdempotencyHorizonDays is how long idempotency keys are kept before the
+	// cleanup worker purges them. Events whose time is older than the horizon
+	// are quarantined so a replay can never be counted twice. Defaults to 400.
+	IdempotencyHorizonDays int `yaml:"idempotency_horizon_days"`
+
+	// IngestMode is "auto" (default), "direct" or "queued". Direct mode stores
+	// and counts events inside the request with group commit and answers
+	// duplicate/conflict definitively. Queued mode publishes to the queue and
+	// lets the worker count them (required for Kafka transport or ClickHouse).
+	IngestMode string `yaml:"ingest_mode"`
+	// IngestFlushers is the number of parallel group-commit loops in direct
+	// mode. Defaults to 4.
+	IngestFlushers int `yaml:"ingest_flushers"`
+
+	// WorkerConcurrency is the number of parallel queue consumers. Defaults to 4.
+	WorkerConcurrency int `yaml:"worker_concurrency"`
+	// WorkerBatchSize is the number of events each consumer commits in one
+	// transaction. Defaults to 500.
+	WorkerBatchSize int `yaml:"worker_batch_size"`
+	// WorkerMaxAttempts is how many times a failing message is retried before
+	// it is marked dead. Defaults to 5.
+	WorkerMaxAttempts int `yaml:"worker_max_attempts"`
 
 	// Store selects the event storage backend.
 	Store StoreConfig `yaml:"store"`
@@ -224,6 +271,13 @@ func defaults() Config {
 		Events: EventsConfig{
 			MaxBatchSize:     DefaultMaxBatchSize,
 			DedupWindowHours: DefaultDedupWindowHours,
+
+			IdempotencyHorizonDays: DefaultIdempotencyHorizonDays,
+			IngestMode:             IngestModeAuto,
+			IngestFlushers:         DefaultIngestFlushers,
+			WorkerConcurrency:      DefaultWorkerConcurrency,
+			WorkerBatchSize:        DefaultWorkerBatchSize,
+			WorkerMaxAttempts:      DefaultWorkerMaxAttempts,
 			Store: StoreConfig{
 				Backend: "postgres",
 				Clickhouse: ClickhouseConfig{

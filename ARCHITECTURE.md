@@ -133,8 +133,8 @@ Read the diagram as three rings. The **core** is one binary against Postgres. Th
 **Consequences:** (+) skew and lateness become documented, testable behaviour instead of silent leakage; feeds the verify check (ADR-009) and the conformance suite. (−) more configuration surface; must be defaulted sanely.
 **Trade-off:** A little complexity at the edge buys the correctness claim that is the brand.
 
-### ADR-003 — Unbounded idempotency via a Postgres constraint
-**Status:** Accepted (superseded field mapping per ADR-005)
+### ADR-003 — Idempotency via a Postgres key claimed in the storing transaction
+**Status:** Accepted, amended 2026-11-24. The first implementation did not match this ADR: the key was purged after 24 hours, the check and the write were separate steps, and the server-assigned ingest channel was part of the identity, so a retry through another endpoint or a concurrent duplicate could be counted twice. The amended mechanism is in [docs/ingest.md](docs/ingest.md): identity is `(project, source, id)`, the key is claimed in the same transaction as the event and its aggregate, and keys are kept for a configurable horizon (default 400 days) with older events quarantined.
 **Context:** A stable per-event identifier is mandatory. Memory-bounded dedup windows (the common streaming approach) silently double-bill on late retries after the window closes.
 **Decision:** Enforce dedup with a unique index on `(tenant_id, source, id)` — `tenant_id` from the API-key auth context (never part of the event body, exactly as today), `source` the ingest channel, `id` the CloudEvents `id` (unchanged in value from the pre-migration `idempotency_key`: callers generate the same string, just place it in `id`). Dedup is **unbounded within the retention horizon**, not a short in-memory window.
 **Alternatives:** Bloom filter / windowed dedup (cheap memory, wrong on late duplicates — a real revenue bug). Bolting the old `idempotency_key` on as a separate CloudEvents extension attribute alongside an independently-invented `id`/`source` (rejected — two divergent identity concepts with no guarantee they agree; see ADR-005).
@@ -158,7 +158,7 @@ Read the diagram as three rings. The **core** is one binary against Postgres. Th
 |---|---|---|
 | `idempotency_key` | `id` | Verbatim — callers keep generating the same string, just place it in `id` |
 | *(API-key auth context)* | *(out-of-band)* | Tenant scoping is never a CloudEvents attribute; enforced the same way it is today |
-| — | `source` | Ingest channel: `/ingest/rest`, `/ingest/batch`, `/ingest/kafka`, or caller-supplied |
+| — | `source` | Producer-supplied, default `default` (amended 2026-11-24). It is part of the idempotency identity, so it must NOT be derived from the endpoint: the same event sent through REST, batch, backfill or Kafka is one event |
 | `metric_key` | `type` | e.g. `com.abaxus.metric.api_calls` |
 | `customer_id` | `subject` | CloudEvents' reserved "subject of the event" slot — enables filtering/routing without decoding `data` |
 | `timestamp` (event_time, ADR-002) | `time` | Unchanged semantics |
@@ -216,7 +216,7 @@ Section numbers refer to the existing README. **Keep** unless noted.
 - Add an **OTLP** ingestion source alongside REST and Kafka, as a separate, later lift — do not present it as part of the CloudEvents migration (different data model, see ADR-005).
 - Add an explicit **Time model** subsection: `event_time` (CloudEvents `time`) meters, `ingest_time` recorded, clock-skew tolerance config, out-of-order guarantee.
 - Promote **late-event policy** to a configurable field (`accept_into_open_period | route_to_next_period | reject | quarantine`) and document the period-adjustment path when a closed period is reopened.
-- Document the **dedup horizon** explicitly (unbounded within retention, enforced on `(tenant_id, source, id)` per ADR-003/ADR-005) — this is a selling point, so state it.
+- Document the **dedup horizon** explicitly (amended 2026-11-24: kept for `idempotency_horizon_days`, default 400; events older than the horizon are quarantined; identity is `(project, source, id)`) — state it exactly, see docs/ingest.md.
 - Add `metric.kind` (`counter | outcome`) per ADR-006 and note the validated `properties` for outcome events.
 - Call out the **breaking-change/migration window** for existing `EventInput` integrations explicitly — this is a real cost of ADR-005 and should not be silently absorbed into a version bump.
 

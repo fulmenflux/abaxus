@@ -21,8 +21,11 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 
 	// eventTS returns a timestamp that lands within the current billing month,
 	// cycling across day 1–27 so no single batch floods a single second.
+	// Offsets stop at today: an event dated in the future is rejected by the
+	// clock-skew check, which made this test fail on every day before the 27th.
+	spread := max(int(now.Sub(periodStart).Hours()/24), 1)
 	eventTS := func(b int) string {
-		return periodStart.AddDate(0, 0, b%27).Format(time.RFC3339)
+		return periodStart.AddDate(0, 0, b%spread).Format(time.RFC3339)
 	}
 
 	// ── 1. Billable metric ────────────────────────────────────────────────────

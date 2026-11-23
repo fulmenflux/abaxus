@@ -176,11 +176,19 @@ func main() {
 		auditWriter.Run(ctx)
 	}()
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		worker.Start(ctx, "worker-1")
-	}()
+	// Consumers are safe to run in parallel (rows are claimed with SKIP LOCKED).
+	workers := cfg.Events.WorkerConcurrency
+	if workers < 1 {
+		workers = 1
+	}
+	for i := 1; i <= workers; i++ {
+		id := fmt.Sprintf("worker-%d", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			worker.Start(ctx, id)
+		}()
+	}
 
 	wg.Add(1)
 	go func() {

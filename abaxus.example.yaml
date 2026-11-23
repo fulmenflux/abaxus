@@ -49,10 +49,42 @@ events:
   # Env: MAX_BATCH_SIZE
   max_batch_size: 1000
 
-  # Sliding window (hours) for idempotency key retention.
-  # Keys older than this are purged by the background cleanup worker.
+  # How long idempotency keys are kept. An event whose id was seen inside this
+  # horizon is never counted twice, however it is retried or through which
+  # endpoint. Events dated older than the horizon are quarantined, so a replay
+  # can never be counted after its key has been purged. Keep it longer than the
+  # longest period a customer can dispute or backfill. See docs/ingest.md.
+  # Env: IDEMPOTENCY_HORIZON_DAYS
+  idempotency_horizon_days: 400
+
+  # Deprecated and ignored. A short dedup window silently double-bills late
+  # retries; use idempotency_horizon_days.
   # Env: DEDUP_WINDOW_HOURS
-  dedup_window_hours: 24
+  # dedup_window_hours: 24
+
+  # How events are written. See docs/ingest.md.
+  #   auto    (default) direct when the store and queue share Postgres, else queued
+  #   direct  store and count events inside the request (group commit); duplicates
+  #           and conflicts are answered definitively
+  #   queued  publish to the queue; the worker counts them (Kafka transport or
+  #           ClickHouse store)
+  # Env: INGEST_MODE
+  ingest_mode: auto
+
+  # Parallel group-commit loops in direct mode. Match to the database's cores:
+  # 4 was best on a 4-CPU PostgreSQL, 8 and 16 were slower (bench/README.md).
+  # Env: INGEST_FLUSHERS
+  ingest_flushers: 4
+
+  # Queue consumers and their batch size (queued mode, and draining after a
+  # switch from queued to direct). Env: WORKER_CONCURRENCY, WORKER_BATCH_SIZE
+  worker_concurrency: 4
+  worker_batch_size: 500
+
+  # Retries before a queue message that cannot be processed is parked as 'dead'
+  # (kept in event_queue for inspection, never silently dropped).
+  # Env: WORKER_MAX_ATTEMPTS
+  worker_max_attempts: 5
 
   # How many months of monthly events partitions (ADR-008) to retain before
   # the cleanup worker drops them (a DROP TABLE, not a row DELETE). 0 (the

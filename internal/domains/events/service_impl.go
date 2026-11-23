@@ -2,196 +2,156 @@ package events
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/config"
+	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
-	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/eventstore"
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/gofiber/fiber/v2"
 )
 
-// Ingest outcomes, returned by EventService.Ingest as the status string.
-const (
-	StatusAccepted    = "accepted"
-	StatusIdempotent  = "idempotent"
-	StatusQuarantined = "quarantined"
-)
+// defaultPolicyTTL is how long a replica caches a metric's ingest policy.
+const defaultPolicyTTL = 5 * time.Second
+
+// Options tunes an eventService. The zero value is usable.
+type Options struct {
+	// HorizonDays: events older than this are quarantined on live ingest.
+	// 0 disables the guard.
+	HorizonDays int
+	// PolicyTTL is the metric-policy cache lifetime. 0 uses the default;
+	// negative disables the cache.
+	PolicyTTL time.Duration
+	// Now is the clock. nil uses time.Now.
+	Now func() time.Time
+	// Direct selects the write strategy: true stores and counts events in the
+	// request (exactly-once, definitive duplicate answers), false queues them
+	// for the worker.
+	Direct bool
+	// Flushers is the number of parallel group-commit loops in direct mode.
+	Flushers int
+}
 
 type eventService struct {
-	repo    EventRepository
-	metrics *observability.Metrics
+	repo        EventRepository
+	metrics     *observability.Metrics
+	policies    *policyCache
+	sink        sink
+	horizonDays int
+	now         func() time.Time
 }
 
-func newEventService(repo EventRepository, metrics *observability.Metrics) EventService {
-	return &eventService{repo: repo, metrics: metrics}
+func newEventService(repo EventRepository, metrics *observability.Metrics, opts Options) *eventService {
+	now := opts.Now
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	ttl := opts.PolicyTTL
+	switch {
+	case ttl == 0:
+		ttl = defaultPolicyTTL
+	case ttl < 0:
+		ttl = 0
+	}
+	svc := &eventService{repo: repo, metrics: metrics, horizonDays: opts.HorizonDays, now: now}
+	if opts.Direct {
+		svc.sink = &directSink{repo: repo, flushers: opts.Flushers}
+	} else {
+		svc.sink = queueSink{repo: repo}
+	}
+	svc.policies = newPolicyCache(ttl, now, func(ctx context.Context, project, metric string) (metricPolicy, error) {
+		skew, late, kind, err := repo.GetMetricPolicy(ctx, project, metric)
+		return metricPolicy{clockSkewSeconds: skew, lateEventPolicy: late, kind: kind}, err
+	})
+	return svc
 }
 
-// NewEventService is the exported constructor for use outside this package
-// (e.g. the ingest subscriber worker).
-func NewEventService(repo EventRepository, metrics *observability.Metrics) EventService {
-	return newEventService(repo, metrics)
+// DirectIngest reports whether the application should store events in the
+// request. "auto" (the default) does so when the queue and the store share a
+// Postgres database, which is what makes the exactly-once write possible.
+func DirectIngest(app *container.App) bool {
+	switch app.Cfg.Events.IngestMode {
+	case config.IngestModeDirect:
+		return true
+	case config.IngestModeQueued:
+		return false
+	}
+	_, canTx := app.EventStore.(eventstore.BatchWriter)
+	return canTx && app.Cfg.Events.Queue.Backend != "kafka"
 }
 
-func (s *eventService) Ingest(ctx context.Context, input domain.EventInput, source string) (string, string, error) {
-	projectID := middleware.ProjectIDFromContext(ctx)
-	if projectID == "" {
-		projectID = "proj_default"
-	}
-
-	evt, apiErr := validateInput(input, source, projectID)
-	if apiErr != nil {
-		return "", "", apiErr
-	}
-
-	clockSkewSeconds, lateEventPolicy, metricKind, err := s.repo.GetMetricPolicy(ctx, projectID, evt.Type)
-	if err != nil {
-		// Metric not registered (or lookup failed) — fall back to config
-		// defaults. Metric pre-registration isn't required at ingest time.
-		clockSkewSeconds = config.DefaultClockSkewToleranceSeconds
-		lateEventPolicy = config.DefaultLateEventPolicy
-		metricKind = config.DefaultMetricKind
-	}
-
-	if metricKind == config.MetricKindOutcome {
-		var outcome domain.OutcomePayload
-		if err := json.Unmarshal(evt.Data.Properties, &outcome); err != nil || outcome.OutcomeType == "" {
-			return "", "", &domain.APIError{Code: "VALIDATION_ERROR",
-				Message: "properties.outcome_type is required for outcome-kind metrics", Field: "data.properties.outcome_type"}
-		}
-	}
-
-	now := time.Now().UTC()
-	if evt.Time.After(now.Add(time.Duration(clockSkewSeconds) * time.Second)) {
-		return "", "", &domain.APIError{Code: "VALIDATION_ERROR",
-			Message: fmt.Sprintf("time is more than %ds ahead of server time (clock-skew tolerance exceeded)", clockSkewSeconds),
-			Field:   "time"}
-	}
-
-	if isLatePeriod(evt.Time, now) {
-		switch lateEventPolicy {
-		case config.LateEventReject:
-			return "", "", &domain.APIError{Code: "VALIDATION_ERROR",
-				Message: "event's billing period has closed and late_event_policy is reject", Field: "time"}
-		case config.LateEventQuarantine:
-			if err := s.repo.QuarantineEvent(ctx, *evt, "late event; late_event_policy=quarantine"); err != nil {
-				return "", "", &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to quarantine event"}
-			}
-			s.metrics.EventsIngested.WithLabelValues(evt.Type, "quarantined").Inc()
-			return evt.ID, StatusQuarantined, nil
-		case config.LateEventRouteToNextPeriod:
-			currentPeriodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-			evt.AggregationPeriodOverride = &currentPeriodStart
-		default: // accept_into_open_period — no-op, aggregates into its own reopened period.
-		}
-	}
-
-	isDup, existingID, err := s.repo.CheckIdempotency(ctx, projectID, evt.Source, evt.ID)
-	if err != nil {
-		return "", "", &domain.APIError{Code: "INTERNAL_ERROR", Message: "Idempotency check failed"}
-	}
-	if isDup {
-		s.metrics.EventsDeduped.Inc()
-		return existingID, StatusIdempotent, nil
-	}
-
-	payload, _ := json.Marshal(evt)
-	if err := s.repo.EnqueueEvent(ctx, evt.ID, payload); err != nil {
-		return "", "", &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to enqueue event"}
-	}
-
-	_ = s.repo.StoreIdempotencyKey(ctx, projectID, evt.Source, evt.ID, evt.ID)
-	s.metrics.EventsIngested.WithLabelValues(evt.Type, "accepted").Inc()
-	return evt.ID, StatusAccepted, nil
-}
-
-func (s *eventService) IngestBatch(ctx context.Context, inputs []domain.EventInput, source string) ([]domain.BatchItemResult, error) {
-	results := make([]domain.BatchItemResult, len(inputs))
-	for i, input := range inputs {
-		eventID, ingestStatus, err := s.Ingest(ctx, input, source)
-		if err != nil {
-			status := fiber.StatusInternalServerError
-			apiErr, ok := err.(*domain.APIError)
-			if ok && apiErr.Code == "VALIDATION_ERROR" {
-				status = fiber.StatusBadRequest
-			}
-			if !ok {
-				apiErr = &domain.APIError{Code: "INTERNAL_ERROR", Message: err.Error()}
-			}
-			results[i] = domain.BatchItemResult{Index: i, Status: status, Error: apiErr}
-		} else {
-			results[i] = domain.BatchItemResult{
-				Index:       i,
-				Status:      fiber.StatusAccepted,
-				EventID:     eventID,
-				Idempotent:  ingestStatus == StatusIdempotent,
-				Quarantined: ingestStatus == StatusQuarantined,
-			}
-		}
-	}
-	return results, nil
-}
-
-// isLatePeriod reports whether eventTime falls in a calendar month earlier
-// than now's — i.e. the event's billing period has already closed (ADR-002).
-func isLatePeriod(eventTime, now time.Time) bool {
-	eventPeriodStart := time.Date(eventTime.Year(), eventTime.Month(), 1, 0, 0, 0, 0, time.UTC)
-	currentPeriodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	return eventPeriodStart.Before(currentPeriodStart)
+// NewService builds the event service from the application container.
+func NewService(app *container.App) EventService {
+	return newEventService(
+		NewRepository(app.EventStore, app.Queue, app.DB),
+		app.Metrics,
+		Options{
+			HorizonDays: app.Cfg.Events.IdempotencyHorizonDays,
+			Direct:      DirectIngest(app),
+			Flushers:    app.Cfg.Events.IngestFlushers,
+		},
+	)
 }
 
 func (s *eventService) Backfill(ctx context.Context, inputs []domain.EventInput) ([]domain.BatchItemResult, error) {
-	projectID := middleware.ProjectIDFromContext(ctx)
-	if projectID == "" {
-		projectID = "proj_default"
-	}
-
+	projectID := projectIDFrom(ctx)
+	now := s.now()
 	results := make([]domain.BatchItemResult, len(inputs))
-	periodsToRecompute := make(map[string]bool)
 
+	var (
+		evts []domain.Event
+		idx  []int // evts[k] came from inputs[idx[k]]
+	)
 	for i, input := range inputs {
-		evt, apiErr := validateInput(input, SourceBackfill, projectID)
+		evt, apiErr := validateInput(input, projectID, now)
 		if apiErr != nil {
 			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusBadRequest, Error: apiErr}
 			continue
 		}
-
-		isDup, existingID, err := s.repo.CheckIdempotency(ctx, projectID, evt.Source, evt.ID)
-		if err != nil {
-			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusInternalServerError,
-				Error: &domain.APIError{Code: "INTERNAL_ERROR", Message: "Idempotency check failed"}}
-			continue
-		}
-		if isDup {
-			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusAccepted,
-				EventID: existingID, Idempotent: true}
-			continue
-		}
-
-		if err := s.repo.IngestEventDirect(ctx, *evt); err != nil {
-			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusInternalServerError,
-				Error: &domain.APIError{Code: "INTERNAL_ERROR", Message: err.Error()}}
-			continue
-		}
-
-		_ = s.repo.StoreIdempotencyKey(ctx, projectID, evt.Source, evt.ID, evt.ID)
-		results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusAccepted, EventID: evt.ID}
-		periodsToRecompute[fmt.Sprintf("%s:%s:%s",
-			evt.Subject, evt.Type, evt.Time.Format("2006-01"))] = true
+		evts = append(evts, *evt)
+		idx = append(idx, i)
+	}
+	if len(evts) == 0 {
+		return results, nil
 	}
 
-	for key := range periodsToRecompute {
-		parts := strings.SplitN(key, ":", 3)
-		if len(parts) == 3 {
-			periodStart, _ := time.Parse("2006-01", parts[2])
-			_ = s.repo.InvalidateUsageAggregates(ctx, parts[0], parts[1], periodStart)
+	res, err := s.repo.WriteDirect(ctx, evts, eventstore.WriteBackfill)
+	if err != nil {
+		for _, i := range idx {
+			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusInternalServerError,
+				Error: &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to store events"}}
 		}
+		return results, nil
+	}
+	for k, i := range idx {
+		r := domain.BatchItemResult{Index: i, Status: fiber.StatusAccepted, EventID: evts[k].ID}
+		switch res.Outcomes[k] {
+		case eventstore.OutcomeDuplicate:
+			r.Idempotent = true
+		case eventstore.OutcomeConflict:
+			r.Status, r.Conflict = fiber.StatusConflict, true
+			r.Error = conflictError(evts[k].ID)
+		}
+		results[i] = r
 	}
 	return results, nil
+}
+
+func projectIDFrom(ctx context.Context) string {
+	if id := middleware.ProjectIDFromContext(ctx); id != "" {
+		return id
+	}
+	return "proj_default"
+}
+
+func conflictError(id string) *domain.APIError {
+	return &domain.APIError{
+		Code:    "IDEMPOTENCY_CONFLICT",
+		Message: "event id " + id + " was already used with different content; the original event was kept",
+		Field:   "id",
+	}
 }
 
 func (s *eventService) List(ctx context.Context, f ListFilter) (domain.CursorPage[domain.Event], error) {
@@ -231,59 +191,4 @@ func (s *eventService) Histogram(ctx context.Context, from, to time.Time, granul
 		buckets = []domain.HistogramBucket{}
 	}
 	return domain.HistogramResponse{Buckets: buckets}, nil
-}
-
-// validateInput parses and validates a CloudEvents EventInput envelope,
-// returning a ready-to-store Event. This is pure business logic with no I/O
-// side effects. source is server-assigned by the caller (ADR-005) and
-// projectID comes from the authenticated API key's context.
-func validateInput(input domain.EventInput, source, projectID string) (*domain.Event, *domain.APIError) {
-	if input.Subject == "" {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-			Message: "subject is required", Field: "subject"}
-	}
-	if input.Type == "" {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-			Message: "type is required", Field: "type"}
-	}
-	if input.ID == "" {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-			Message: "id is required", Field: "id"}
-	}
-
-	specVersion := input.SpecVersion
-	if specVersion == "" {
-		specVersion = "1.0"
-	} else if specVersion != "1.0" {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-			Message: "specversion must be 1.0", Field: "specversion"}
-	}
-
-	var ts time.Time
-	if input.Time == "" {
-		ts = time.Now().UTC()
-	} else {
-		var err error
-		ts, err = time.Parse(time.RFC3339, input.Time)
-		if err != nil {
-			ts, err = time.Parse(time.RFC3339Nano, input.Time)
-			if err != nil {
-				return nil, &domain.APIError{Code: "VALIDATION_ERROR",
-					Message: "time must be ISO8601", Field: "time"}
-			}
-		}
-	}
-
-	return &domain.Event{
-		Seq:         idgen.NewULID(),
-		ID:          input.ID,
-		Source:      source,
-		SpecVersion: specVersion,
-		Type:        input.Type,
-		Subject:     input.Subject,
-		Time:        ts,
-		ReceivedAt:  time.Now().UTC(),
-		ProjectID:   projectID,
-		Data:        input.Data,
-	}, nil
 }

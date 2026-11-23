@@ -102,7 +102,16 @@ config:
     corsOrigins: "*"
   events:
     maxBatchSize: 1000
-    dedupWindowHours: 24
+    # How long idempotency keys are kept; older events are quarantined.
+    # Replaces dedupWindowHours (ignored). See docs/ingest.md.
+    idempotencyHorizonDays: 400
+    # auto | direct | queued. See docs/ingest.md.
+    ingestMode: auto
+    # Parallel group-commit loops; match the database's CPU count.
+    ingestFlushers: 4
+    workerConcurrency: 4
+    workerBatchSize: 500
+    workerMaxAttempts: 5
     # Months of monthly events partitions (ADR-008) to retain before the
     # cleanup worker drops them. 0 = retain forever. See docs/operations.md.
     retentionMonths: 0

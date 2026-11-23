@@ -30,7 +30,7 @@ func (s *E2ESuite) TestPricePlanVersioning_PreciseInvoices() {
 	periodEnd := periodStart.AddDate(0, 1, 0)
 
 	eventTS := func(b int) string {
-		return periodStart.AddDate(0, 0, b%26).Format(time.RFC3339)
+		return periodStart.AddDate(0, 0, b%max(int(now.Sub(periodStart).Hours()/24), 1)).Format(time.RFC3339)
 	}
 	sendBatch := func(events []map[string]any) {
 		var resp map[string]any
