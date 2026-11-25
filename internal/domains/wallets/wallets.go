@@ -22,6 +22,9 @@ var ErrInsufficient = errors.New("insufficient balance")
 // ErrReferenceReused means a reference was used before with a different amount.
 var ErrReferenceReused = errors.New("reference already used with a different amount")
 
+// ErrCustomerNotFound means the customer does not exist in the project, so no wallet can be read or opened.
+var ErrCustomerNotFound = errors.New("customer not found")
+
 // ErrCurrency means the wallet already holds another currency.
 var ErrCurrency = errors.New("wallet holds a different currency")
 
@@ -65,6 +68,18 @@ func project(ctx context.Context) string {
 	return "proj_default"
 }
 
+func (s *Service) customerExists(ctx context.Context, customerID string) error {
+	var ok bool
+	if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM customers WHERE id = $1 AND project_id = $2)`,
+		customerID, project(ctx)).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return ErrCustomerNotFound
+	}
+	return nil
+}
+
 // Balance returns the balance and currency. exists is false when the customer
 // has no ledger rows, so callers can tell "no wallet" from "empty wallet".
 func (s *Service) Balance(ctx context.Context, customerID string) (bal decimal.Decimal, currency string, exists bool, err error) {
@@ -80,6 +95,9 @@ func (s *Service) Get(ctx context.Context, customerID string, limit int) (Wallet
 	w := Wallet{CustomerID: customerID, Entries: []Entry{}}
 	var exists bool
 	var err error
+	if err = s.customerExists(ctx, customerID); err != nil {
+		return w, err
+	}
 	if w.Balance, w.Currency, exists, err = s.Balance(ctx, customerID); err != nil {
 		return w, err
 	}
@@ -119,6 +137,9 @@ func (s *Service) post(ctx context.Context, customerID, kind string, signed deci
 	var out Entry
 	if !p.Amount.IsPositive() {
 		return out, false, fmt.Errorf("amount must be greater than zero")
+	}
+	if err := s.customerExists(ctx, customerID); err != nil {
+		return out, false, err
 	}
 	pid := project(ctx)
 	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{})
@@ -186,4 +207,17 @@ func (s *Service) post(ctx context.Context, customerID, kind string, signed deci
 		return out, false, err
 	}
 	return out, false, tx.Commit(ctx)
+}
+
+// EntryByReference finds a ledger entry by its reference.
+func (s *Service) EntryByReference(ctx context.Context, customerID, reference string) (Entry, bool, error) {
+	var e Entry
+	err := s.db.QueryRow(ctx, `
+		SELECT id, kind, amount, currency, COALESCE(reference,''), COALESCE(note,''), created_at
+		  FROM wallet_ledger WHERE project_id = $1 AND customer_id = $2 AND reference = $3`,
+		project(ctx), customerID, reference).Scan(&e.ID, &e.Kind, &e.Amount, &e.Currency, &e.Reference, &e.Note, &e.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return e, false, nil
+	}
+	return e, err == nil, err
 }

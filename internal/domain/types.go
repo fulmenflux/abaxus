@@ -460,6 +460,9 @@ type Charge struct {
 	MetricKey  string          `json:"metric_key"`
 	Model      string          `json:"model"` // per_unit, tiered, volume, package, flat_fee
 	Properties json.RawMessage `json:"properties"`
+	// TaxRate is the VAT percent for this charge on e-invoices. Empty uses the
+	// seller's default rate.
+	TaxRate string `json:"tax_rate,omitempty"`
 }
 
 type PerUnitProps struct {
@@ -572,6 +575,8 @@ type CalculationResult struct {
 }
 
 type LineItem struct {
+	// TaxRate is the VAT percent copied from the charge. Empty means the seller's default.
+	TaxRate    string          `json:"tax_rate,omitempty"`
 	ChargeKey  string          `json:"charge_key"`
 	MetricKey  string          `json:"metric_key"`
 	Model      string          `json:"model"`
@@ -622,16 +627,18 @@ type Invoice struct {
 	ID string `json:"id"`
 	// Number is the legal invoice number, assigned once when the invoice is
 	// issued, from one gapless series per project. Never reused.
-	Number      string                       `json:"number,omitempty"`
-	CustomerID  string                       `json:"customer_id"`
-	PeriodStart time.Time                    `json:"period_start"`
-	PeriodEnd   time.Time                    `json:"period_end"`
-	Currency    string                       `json:"currency"`
-	TotalAmount decimal.Decimal              `json:"total_amount"`
-	Status      string                       `json:"status"` // issued, void
-	Source      string                       `json:"source"` // manual, auto
-	Billings    []InvoiceSubscriptionBilling `json:"billings"`
-	CreatedAt   time.Time                    `json:"created_at"`
+	Number string `json:"number,omitempty"`
+	// CreditApplied is prepaid credit used toward the invoice when it was charged.
+	CreditApplied decimal.Decimal              `json:"credit_applied"`
+	CustomerID    string                       `json:"customer_id"`
+	PeriodStart   time.Time                    `json:"period_start"`
+	PeriodEnd     time.Time                    `json:"period_end"`
+	Currency      string                       `json:"currency"`
+	TotalAmount   decimal.Decimal              `json:"total_amount"`
+	Status        string                       `json:"status"` // issued, void
+	Source        string                       `json:"source"` // manual, auto
+	Billings      []InvoiceSubscriptionBilling `json:"billings"`
+	CreatedAt     time.Time                    `json:"created_at"`
 }
 
 type InvoiceInput struct {
@@ -842,6 +849,8 @@ type AuditLog struct {
 	CreatedAt  time.Time       `json:"created_at"`
 	PrevHash   string          `json:"prev_hash"`
 	Hash       string          `json:"hash"`
+	// ProjectID is the chain the entry belongs to; used by verification, not part of the response.
+	ProjectID string `json:"-"`
 }
 
 // AuditVerifyResult is the response of GET /v1/audit-logs/verify: recomputes
@@ -854,4 +863,31 @@ type AuditVerifyResult struct {
 	BrokenAtSeq  *int64    `json:"broken_at_seq,omitempty"`
 	BrokenAtID   string    `json:"broken_at_id,omitempty"`
 	ComputedAt   time.Time `json:"computed_at"`
+}
+
+// ── Credit notes ─────────────────────────────────────────────────────────────
+
+// CreditNote corrects an issued invoice. It never edits the invoice: the
+// invoice keeps its number and content, and the credit note has its own number
+// from its own gapless series. Amounts are net of VAT and positive.
+type CreditNote struct {
+	ID            string          `json:"id"`
+	Number        string          `json:"number"`
+	InvoiceID     string          `json:"invoice_id"`
+	InvoiceNumber string          `json:"invoice_number"`
+	CustomerID    string          `json:"customer_id"`
+	Reason        string          `json:"reason"`
+	Currency      string          `json:"currency"`
+	PeriodStart   time.Time       `json:"period_start"`
+	PeriodEnd     time.Time       `json:"period_end"`
+	Lines         []LineItem      `json:"lines"`
+	NetAmount     decimal.Decimal `json:"net_amount"`
+	CreatedAt     time.Time       `json:"created_at"`
+}
+
+// CreditNoteInput asks for a credit note. Without Amount the whole invoice is
+// credited, line by line. With Amount that much (net) is credited as one line.
+type CreditNoteInput struct {
+	Reason string `json:"reason"`
+	Amount string `json:"amount,omitempty"`
 }

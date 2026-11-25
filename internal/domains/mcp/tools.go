@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
@@ -14,6 +15,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domains/events"
 	"github.com/abaxus/abaxus-api/internal/domains/ingest"
 	"github.com/abaxus/abaxus-api/internal/domains/manifest"
+	"github.com/abaxus/abaxus-api/internal/domains/pricing"
 	"github.com/abaxus/abaxus-api/internal/domains/wallets"
 	"github.com/abaxus/abaxus-api/internal/einvoice"
 	"github.com/shopspring/decimal"
@@ -181,7 +183,7 @@ func Tools(app *container.App) []Tool {
 		},
 		{
 			Name: "get_forecast", ReadOnly: true,
-			Description: "Project this month's usage for a customer and metric to month end by extending the pace so far (linear). Sum and count metrics only.",
+			Description: "Project this month's usage for a customer and metric to month end: sum and count are extended at the pace so far, other metrics hold their value.",
 			Schema:      obj([]string{"customer_id", "metric"}, map[string]any{"customer_id": str("Customer id."), "metric": str("Metric key.")}),
 			Run: func(ctx context.Context, args json.RawMessage) (any, error) {
 				var in struct {
@@ -192,6 +194,20 @@ func Tools(app *container.App) []Tool {
 					return nil, err
 				}
 				return bud.Forecast(ctx, in.CustomerID, in.Metric)
+			},
+		},
+		{
+			Name: "get_spend_forecast", ReadOnly: true,
+			Description: "What a subscription is on course to cost this month, priced with its own plan. Without VAT, discounts or credit.",
+			Schema:      obj([]string{"subscription_id"}, map[string]any{"subscription_id": str("Subscription id.")}),
+			Run: func(ctx context.Context, args json.RawMessage) (any, error) {
+				var in struct {
+					SubscriptionID string `json:"subscription_id"`
+				}
+				if err := decode(args, &in); err != nil {
+					return nil, err
+				}
+				return pricing.ForecastSpend(ctx, app.DB, in.SubscriptionID, time.Now().UTC())
 			},
 		},
 		{

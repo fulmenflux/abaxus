@@ -33,6 +33,7 @@ var tables = []jsonTable{
 	{KindWallet, `SELECT to_jsonb(t) FROM wallet_ledger t WHERE t.project_id = $1 ORDER BY t.id`},
 	{KindInvoice, `SELECT to_jsonb(t) FROM invoices t WHERE t.project_id = $1 ORDER BY t.created_at, t.id`},
 	{KindInvoiceEvent, `SELECT to_jsonb(t) FROM invoice_events t WHERE t.project_id = $1 ORDER BY t.created_at, t.id`},
+	{KindCreditNote, `SELECT to_jsonb(t) FROM credit_notes t WHERE t.project_id = $1 ORDER BY t.created_at, t.id`},
 	{KindCounter, `SELECT to_jsonb(t) FROM invoice_counters t WHERE t.project_id = $1 ORDER BY t.series`},
 }
 

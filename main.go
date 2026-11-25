@@ -225,7 +225,15 @@ func main() {
 		webhookDeliveryWorker.Start(ctx)
 	}()
 
-	sqlSources := connectorsdomain.New(app).SQL()
+	connectorsApp := connectorsdomain.New(app)
+	fileSources := connectorsApp.Files()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		fileSources.Run(ctx)
+	}()
+
+	sqlSources := connectorsApp.SQL()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

@@ -74,7 +74,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 			"Failed to create subscription", "")
 	}
 
-	h.audit.Log("webhook.subscription.created", "webhook_subscription", sub.ID, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "webhook.subscription.created", "webhook_subscription", sub.ID, map[string]any{
 		"url": sub.URL, "event_types": sub.EventTypes,
 	})
 	return apperr.WriteJSON(c, fiber.StatusCreated, domain.WebhookSubscriptionCreateResponse{
@@ -112,7 +112,7 @@ func (h *Handler) Delete(c *fiber.Ctx) error {
 	if !found {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Subscription not found", "id")
 	}
-	h.audit.Log("webhook.subscription.deleted", "webhook_subscription", c.Params("id"), nil)
+	h.audit.LogCtx(c.UserContext(), "webhook.subscription.deleted", "webhook_subscription", c.Params("id"), nil)
 	return apperr.WriteJSON(c, fiber.StatusOK, map[string]string{"status": "deleted"})
 }
 

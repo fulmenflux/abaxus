@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -96,10 +97,18 @@ func (s *Server) Handle(c *fiber.Ctx) error {
 	if len(req.ID) == 0 {
 		return c.SendStatus(fiber.StatusAccepted)
 	}
-	result, rerr := s.dispatch(c.UserContext(), req)
+	ctx := c.UserContext()
+	if key := middleware.GetAPIKey(c); key != nil && key.KeyType == middleware.KeyTypeReadOnly {
+		ctx = context.WithValue(ctx, readOnlyKey{}, true)
+	}
+	result, rerr := s.dispatch(ctx, req)
 	resp := response{JSONRPC: "2.0", ID: req.ID, Result: result, Error: rerr}
 	return c.JSON(resp)
 }
+
+type readOnlyKey struct{}
+
+func isReadOnly(ctx context.Context) bool { v, _ := ctx.Value(readOnlyKey{}).(bool); return v }
 
 func nullID(id json.RawMessage) json.RawMessage {
 	if len(id) == 0 {
@@ -122,6 +131,9 @@ func (s *Server) dispatch(ctx context.Context, req request) (any, *rpcError) {
 	case "tools/list":
 		list := make([]map[string]any, 0, len(s.tools))
 		for _, t := range s.tools {
+			if isReadOnly(ctx) && !t.ReadOnly {
+				continue // a read-only key does not even see tools that change things
+			}
 			list = append(list, map[string]any{
 				"name": t.Name, "description": t.Description, "inputSchema": t.Schema,
 				"annotations": map[string]any{"readOnlyHint": t.ReadOnly},
@@ -139,6 +151,9 @@ func (s *Server) dispatch(ctx context.Context, req request) (any, *rpcError) {
 		tool, ok := s.index[p.Name]
 		if !ok {
 			return nil, &rpcError{codeInvalidParams, fmt.Sprintf("unknown tool %q", p.Name)}
+		}
+		if isReadOnly(ctx) && !tool.ReadOnly {
+			return toolResult(fmt.Sprintf("%s changes data and this key is read-only. Use a secret key.", tool.Name), true), nil
 		}
 		if len(p.Arguments) == 0 {
 			p.Arguments = json.RawMessage("{}")

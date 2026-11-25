@@ -41,6 +41,7 @@ const (
 	KindWallet       = "wallet_ledger"
 	KindInvoice      = "invoice"
 	KindInvoiceEvent = "invoice_event"
+	KindCreditNote   = "credit_note"
 	KindCounter      = "invoice_counter"
 	KindEvent        = "event"
 )

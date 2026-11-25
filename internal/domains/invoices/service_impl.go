@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/abaxus/abaxus-api/internal/projectctx"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/domains/wallets"
 	"github.com/abaxus/abaxus-api/internal/payments"
 	"github.com/jackc/pgx/v5"
 	"github.com/rs/zerolog"
@@ -19,11 +21,20 @@ type invoiceService struct {
 	repo        InvoiceRepository
 	calc        Calculator
 	paymentsSvc *payments.Service
+	wallet      Wallet
 	log         zerolog.Logger
 }
 
-func newInvoiceService(repo InvoiceRepository, calc Calculator, paymentsSvc *payments.Service, log zerolog.Logger) InvoiceService {
-	return &invoiceService{repo: repo, calc: calc, paymentsSvc: paymentsSvc, log: log}
+// Wallet is the prepaid credit an invoice draws on when it is charged.
+type Wallet interface {
+	Balance(ctx context.Context, customerID string) (decimal.Decimal, string, bool, error)
+	Debit(ctx context.Context, customerID string, p wallets.Posting) (wallets.Entry, bool, error)
+	Grant(ctx context.Context, customerID string, p wallets.Posting) (wallets.Entry, bool, error)
+	EntryByReference(ctx context.Context, customerID, reference string) (wallets.Entry, bool, error)
+}
+
+func newInvoiceService(repo InvoiceRepository, calc Calculator, paymentsSvc *payments.Service, wallet Wallet, log zerolog.Logger) InvoiceService {
+	return &invoiceService{repo: repo, calc: calc, paymentsSvc: paymentsSvc, wallet: wallet, log: log}
 }
 
 func (s *invoiceService) Create(ctx context.Context, input domain.InvoiceInput) (domain.Invoice, error) {
@@ -223,8 +234,25 @@ func (s *invoiceService) Charge(ctx context.Context, invoiceID string) (ChargeRe
 			Message: fmt.Sprintf("invoice is already %s", inv.Status)}
 	}
 
-	result, err := s.paymentsSvc.Charge(ctx, inv.CustomerID, inv.TotalAmount, inv.Currency)
+	credit, err := s.applyCredit(ctx, invoiceID, inv)
 	if err != nil {
+		return ChargeResult{}, err
+	}
+	due := inv.TotalAmount.Sub(credit)
+
+	// Prepaid credit covered everything: no card is charged.
+	if !due.IsPositive() {
+		_ = s.repo.UpdateStatus(ctx, invoiceID, "paid")
+		_ = s.repo.LogEvent(ctx, invoiceID, "paid_with_credit", "system", map[string]any{
+			"credit_applied": credit.String(), "currency": inv.Currency,
+		})
+		return ChargeResult{Provider: "prepaid_credit", Amount: decimal.Zero, Currency: inv.Currency, Status: "paid", CreditApplied: credit}, nil
+	}
+
+	result, err := s.paymentsSvc.Charge(ctx, inv.CustomerID, due, inv.Currency)
+	if err != nil {
+		// The card failed: give the credit back so the customer is not out of pocket.
+		s.releaseCredit(ctx, invoiceID, inv.CustomerID, credit)
 		_ = s.repo.LogEvent(ctx, invoiceID, "payment_failed", "system", map[string]any{"error": err.Error()})
 		return ChargeResult{}, err
 	}
@@ -233,7 +261,8 @@ func (s *invoiceService) Charge(ctx context.Context, invoiceID string) (ChargeRe
 	_ = s.repo.LogEvent(ctx, invoiceID, "payment_charged", "system", map[string]any{
 		"provider":                result.Provider,
 		"provider_transaction_id": result.ProviderTransactionID,
-		"amount":                  inv.TotalAmount.String(),
+		"amount":                  due.String(),
+		"credit_applied":          credit.String(),
 		"currency":                inv.Currency,
 		"status":                  result.Status,
 	})
@@ -241,10 +270,86 @@ func (s *invoiceService) Charge(ctx context.Context, invoiceID string) (ChargeRe
 	return ChargeResult{
 		Provider:              result.Provider,
 		ProviderTransactionID: result.ProviderTransactionID,
-		Amount:                inv.TotalAmount,
+		Amount:                due,
 		Currency:              inv.Currency,
 		Status:                result.Status,
+		CreditApplied:         credit,
 	}, nil
+}
+
+// applyCredit draws the customer's prepaid credit down against the invoice, up
+// to the invoice total, and records how much on the invoice.
+//
+// Each attempt has its own debit reference, "invoice:<id>:<attempt>". A retry
+// after a crash between the debit and the bookkeeping finds the entry by its
+// reference and records it instead of debiting again. An attempt whose card
+// charge failed is closed by returning the credit and moving to the next
+// attempt number, so the next charge can use the credit again.
+func (s *invoiceService) applyCredit(ctx context.Context, invoiceID string, inv InvoiceForCharge) (decimal.Decimal, error) {
+	if s.wallet == nil {
+		return decimal.Zero, nil
+	}
+	applied, attempt, err := s.repo.CreditState(ctx, invoiceID)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	if applied.IsPositive() {
+		return applied, nil // already taken by an earlier call of this attempt
+	}
+	ref := fmt.Sprintf("invoice:%s:%d", invoiceID, attempt)
+
+	if e, ok, err := s.wallet.EntryByReference(ctx, inv.CustomerID, ref); err != nil {
+		return decimal.Zero, err
+	} else if ok { // debited, then the process stopped before recording it
+		used := e.Amount.Neg()
+		return used, s.repo.SetCredit(ctx, invoiceID, used, attempt)
+	}
+
+	bal, cur, exists, err := s.wallet.Balance(ctx, inv.CustomerID)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	// Credit is never converted between currencies.
+	if !exists || !strings.EqualFold(cur, inv.Currency) {
+		return decimal.Zero, nil
+	}
+	use := decimal.Min(bal, inv.TotalAmount).Round(6)
+	if !use.IsPositive() {
+		return decimal.Zero, nil
+	}
+	if _, _, err := s.wallet.Debit(ctx, inv.CustomerID, wallets.Posting{
+		Amount: use, Reference: ref, Note: "Applied to invoice " + invoiceID,
+	}); err != nil {
+		if errors.Is(err, wallets.ErrInsufficient) {
+			return decimal.Zero, nil // another charge used the credit first
+		}
+		return decimal.Zero, err
+	}
+	if err := s.repo.SetCredit(ctx, invoiceID, use, attempt); err != nil {
+		return decimal.Zero, err
+	}
+	_ = s.repo.LogEvent(ctx, invoiceID, "credit_applied", "system", map[string]any{"amount": use.String(), "currency": inv.Currency})
+	return use, nil
+}
+
+// releaseCredit returns credit taken for an invoice whose card charge failed.
+func (s *invoiceService) releaseCredit(ctx context.Context, invoiceID, customerID string, credit decimal.Decimal) {
+	if s.wallet == nil || !credit.IsPositive() {
+		return
+	}
+	_, attempt, err := s.repo.CreditState(ctx, invoiceID)
+	if err != nil {
+		s.log.Error().Err(err).Str("invoice", invoiceID).Msg("could not read credit state to return credit")
+		return
+	}
+	if _, _, err := s.wallet.Grant(ctx, customerID, wallets.Posting{
+		Amount: credit, Reference: fmt.Sprintf("invoice:%s:%d:refund", invoiceID, attempt), Note: "Card charge failed, credit returned",
+	}); err != nil {
+		s.log.Error().Err(err).Str("invoice", invoiceID).Msg("could not return prepaid credit after a failed charge")
+		return
+	}
+	_ = s.repo.SetCredit(ctx, invoiceID, decimal.Zero, attempt+1)
+	_ = s.repo.LogEvent(ctx, invoiceID, "credit_returned", "system", map[string]any{"amount": credit.String()})
 }
 
 func (s *invoiceService) Archive(ctx context.Context, invoiceID string) (domain.Invoice, error) {
@@ -279,6 +384,9 @@ func (s *invoiceService) runAutoInvoicingImpl(ctx context.Context) error {
 	}
 	now := time.Now().UTC()
 	for _, sub := range subs {
+		// The worker has no request: act inside the subscription's own project, so invoices are numbered
+		// in that project's series and customer ids resolve there.
+		ctx := projectctx.With(ctx, sub.ProjectID)
 		periodStart := time.Date(sub.StartDate.Year(), sub.StartDate.Month(), 1, 0, 0, 0, 0, time.UTC)
 		for {
 			periodEnd := periodStart.AddDate(0, 1, 0)

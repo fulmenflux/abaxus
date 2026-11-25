@@ -9,6 +9,7 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/apperr"
 	"github.com/abaxus/abaxus-api/internal/container"
+	"github.com/abaxus/abaxus-api/internal/domains/creditnotes"
 	"github.com/abaxus/abaxus-api/internal/domains/customers"
 	"github.com/abaxus/abaxus-api/internal/domains/invoices"
 	"github.com/abaxus/abaxus-api/internal/domains/settings"
@@ -23,19 +24,21 @@ const DefaultTemplate = "html"
 
 // Handler serves /v1/invoice-templates and /v1/invoices/:id/render.
 type Handler struct {
-	invoices  invoices.InvoiceRepository
-	customers customers.CustomerRepository
-	settings  settings.SettingsRepository
-	log       zerolog.Logger
+	invoices    invoices.InvoiceRepository
+	customers   customers.CustomerRepository
+	settings    settings.SettingsRepository
+	creditNotes *creditnotes.Service
+	log         zerolog.Logger
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
 	return &Handler{
-		invoices:  invoices.NewPostgresRepository(app.DB),
-		customers: customers.NewPostgresRepository(app.DB),
-		settings:  settings.NewPostgresRepository(app.DB),
-		log:       app.Log,
+		invoices:    invoices.NewPostgresRepository(app.DB),
+		customers:   customers.NewPostgresRepository(app.DB),
+		settings:    settings.NewPostgresRepository(app.DB),
+		creditNotes: creditnotes.NewService(app.DB),
+		log:         app.Log,
 	}
 }
 
@@ -47,6 +50,33 @@ func (h *Handler) Templates(c *fiber.Ctx) error {
 // Render handles GET /v1/invoices/:id/render?template=ubl-peppol-bis3.
 // It answers the document, or 422 listing exactly which details are missing.
 func (h *Handler) Render(c *fiber.Ctx) error {
+	inv, err := h.invoices.GetByID(c.UserContext(), c.Params("id"))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Invoice not found", "id")
+	}
+	if err != nil {
+		h.log.Error().Err(err).Msg("load invoice")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
+	}
+	return h.render(c, einvoice.FromInvoice(inv), inv.CustomerID)
+}
+
+// RenderCreditNote handles GET /v1/credit-notes/:id/render?template=… .
+func (h *Handler) RenderCreditNote(c *fiber.Ctx) error {
+	cn, err := h.creditNotes.Get(c.UserContext(), c.Params("id"))
+	if errors.Is(err, creditnotes.ErrNotFound) {
+		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Credit note not found", "id")
+	}
+	if err != nil {
+		h.log.Error().Err(err).Msg("load credit note")
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
+	}
+	return h.render(c, einvoice.FromCreditNote(cn), cn.CustomerID)
+}
+
+// render builds the canonical document for a customer and writes it in the
+// requested format.
+func (h *Handler) render(c *fiber.Ctx, doc einvoice.Document, customerID string) error {
 	ctx := c.UserContext()
 	tplID := c.Query("template", DefaultTemplate)
 	tpl, ok := einvoice.Get(tplID)
@@ -55,17 +85,8 @@ func (h *Handler) Render(c *fiber.Ctx) error {
 			"No such template. GET /v1/invoice-templates lists them.", "template")
 	}
 
-	inv, err := h.invoices.GetByID(ctx, c.Params("id"))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Invoice not found", "id")
-	}
-	if err != nil {
-		h.log.Error().Err(err).Msg("load invoice")
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
-	}
-
-	name, meta := inv.CustomerID, map[string]string{}
-	if cust, err := h.customers.Get(ctx, inv.CustomerID); err == nil && cust != nil {
+	name, meta := customerID, map[string]string{}
+	if cust, err := h.customers.Get(ctx, customerID); err == nil && cust != nil {
 		name, meta = cust.Name, cust.Metadata
 	}
 
@@ -80,11 +101,11 @@ func (h *Handler) Render(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
 	}
 
-	canon, found := einvoice.Build(inv, name, meta, seller)
+	canon, found := einvoice.BuildDocument(doc, name, meta, seller)
 	if probs := tpl.Validate(canon, found); len(probs) > 0 {
 		return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": fiber.Map{
 			"code":     "INVOICE_INCOMPLETE",
-			"message":  "The invoice cannot be rendered in this format until these details are fixed",
+			"message":  "The document cannot be rendered in this format until these details are fixed",
 			"template": tpl.ID(),
 			"problems": probs,
 		}})

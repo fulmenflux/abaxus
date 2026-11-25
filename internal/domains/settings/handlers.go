@@ -66,7 +66,7 @@ func (h *Handler) Upsert(c *fiber.Ctx) error {
 	if err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Upsert failed", "")
 	}
-	h.audit.Log("settings.updated", "settings", section+"/"+page, nil)
+	h.audit.LogCtx(c.UserContext(), "settings.updated", "settings", section+"/"+page, nil)
 	return apperr.WriteJSON(c, fiber.StatusOK, s)
 }
 

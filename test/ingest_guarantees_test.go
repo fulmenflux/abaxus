@@ -44,6 +44,7 @@ import (
 // ingestStack is one fully wired application on its own database.
 type ingestStack struct {
 	mode  string
+	drop  string // events.file_drop_root of this stack
 	app   *fiber.App
 	db    *pgxpool.Pool
 	store eventstore.EventStore
@@ -136,6 +137,7 @@ func startIngestStacks(t *testing.T) map[string]*ingestStack {
 		require.NoError(t, migrations.Run(ctx, pool))
 
 		store := eventstore.NewPostgres(pool)
+		dropRoot := t.TempDir()
 		cfg := &config.Config{
 			Security: config.SecurityConfig{MasterKey: testMasterKey, EncryptionKey: testEncryptKey},
 			Server:   config.ServerConfig{Port: "0", LogLevel: "warn"},
@@ -150,6 +152,8 @@ func startIngestStacks(t *testing.T) map[string]*ingestStack {
 				Store:                  config.StoreConfig{Backend: "postgres"},
 				Queue:                  config.QueueConfig{Backend: "postgres"},
 				IngestSubscriber:       config.SubscriberConfig{Backend: "noop"},
+				FileDropRoot:           dropRoot,
+				EnforceHardCaps:        true,
 			},
 		}
 		auditWriter := audit.New(pool, zerolog.Nop())
@@ -161,7 +165,7 @@ func startIngestStacks(t *testing.T) map[string]*ingestStack {
 		worker := pgq.New(app)
 		go worker.Start(ctx, "ingest-test-worker")
 
-		stacks[mode] = &ingestStack{mode: mode, app: server.Build(app), db: pool, store: store}
+		stacks[mode] = &ingestStack{mode: mode, drop: dropRoot, app: server.Build(app), db: pool, store: store}
 	}
 	return stacks
 }

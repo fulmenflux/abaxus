@@ -30,14 +30,23 @@ const (
 type Handler struct {
 	svc   events.EventService
 	sql   *SQLService
+	files *FileService
 	audit *audit.Writer
 }
 
 // New creates a Handler from the application container.
 func New(app *container.App) *Handler {
 	svc := events.NewService(app)
-	return &Handler{svc: svc, sql: NewSQLService(app.DB, svc, app.Cfg.Security.EncryptionKey, app.Log), audit: app.Audit}
+	return &Handler{
+		svc:   svc,
+		sql:   NewSQLService(app.DB, svc, app.Cfg.Security.EncryptionKey, app.Log),
+		files: NewFileService(app.DB, svc, app.Cfg.Events.FileDropRoot, app.Log),
+		audit: app.Audit,
+	}
 }
+
+// Files returns the file source service, so main can run its watcher.
+func (h *Handler) Files() *FileService { return h.files }
 
 // SQL returns the SQL source service, so main can run its poller.
 func (h *Handler) SQL() *SQLService { return h.sql }
@@ -101,16 +110,26 @@ func IngestEvents(ctx context.Context, svc events.EventService, evs []domain.Eve
 	return infra
 }
 
-// OTLPMetrics handles POST /v1/otlp/v1/metrics (OTLP/HTTP, JSON encoding).
+// OTLPMetrics handles POST /v1/otlp/v1/metrics (OTLP/HTTP, protobuf or JSON encoding).
 // Point a collector's otlphttp exporter at <base>/v1/otlp with encoding: json
 // and delta temporality. ?customer_attribute= names the attribute that holds
 // the customer id (default customer_id).
 func (h *Handler) OTLPMetrics(c *fiber.Ctx) error {
-	if ct := strings.ToLower(c.Get(fiber.HeaderContentType)); !strings.HasPrefix(ct, "application/json") {
+	body := c.Body()
+	protobuf := false
+	switch ct := strings.ToLower(c.Get(fiber.HeaderContentType)); {
+	case strings.HasPrefix(ct, "application/json"):
+	case strings.HasPrefix(ct, "application/x-protobuf"):
+		protobuf = true
+		var err error
+		if body, err = protoToJSON(body); err != nil {
+			return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "not an OTLP protobuf metrics export: "+err.Error(), "")
+		}
+	default:
 		return apperr.WriteError(c, fiber.StatusUnsupportedMediaType, "UNSUPPORTED_MEDIA_TYPE",
-			"OTLP JSON only: set the exporter's encoding to json (protobuf is not supported)", "")
+			"send OTLP as application/x-protobuf or application/json", "")
 	}
-	res, err := connectors.ParseOTLPMetrics(c.Body(), c.Query("customer_attribute"))
+	res, err := connectors.ParseOTLPMetrics(body, c.Query("customer_attribute"))
 	if err != nil {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", err.Error(), "")
 	}
@@ -127,6 +146,9 @@ func (h *Handler) OTLPMetrics(c *fiber.Ctx) error {
 
 	if s.Accepted+s.Duplicate+s.Quarantined == 0 && s.Rejected+s.Conflicts > 0 {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", strings.Join(s.Errors, "; "), "")
+	}
+	if protobuf {
+		return otlpProtoResponse(c, s)
 	}
 	// OTLP's own response shape. Rejected points are reported, not retried.
 	resp := fiber.Map{}
@@ -223,7 +245,7 @@ func (h *Handler) CreateSQL(c *fiber.Ctx) error {
 	case err != nil:
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Failed to save source", "")
 	}
-	h.audit.Log("connector.sql.created", "sql_source", src.ID, map[string]any{"name": src.Name})
+	h.audit.LogCtx(c.UserContext(), "connector.sql.created", "sql_source", src.ID, map[string]any{"name": src.Name})
 	return apperr.WriteJSON(c, fiber.StatusCreated, src)
 }
 
@@ -244,13 +266,64 @@ func (h *Handler) DeleteSQL(c *fiber.Ctx) error {
 		}
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Failed to delete source", "")
 	}
-	h.audit.Log("connector.sql.deleted", "sql_source", c.Params("id"), nil)
+	h.audit.LogCtx(c.UserContext(), "connector.sql.deleted", "sql_source", c.Params("id"), nil)
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
 // RunSQL handles POST /v1/connectors/sql/:id/run: poll once now.
 func (h *Handler) RunSQL(c *fiber.Ctx) error {
 	sum, err := h.sql.RunNow(c.UserContext(), c.Params("id"))
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Source not found", "id")
+	case err != nil:
+		return apperr.WriteError(c, fiber.StatusBadGateway, "SOURCE_ERROR", err.Error(), "")
+	}
+	return apperr.WriteJSON(c, fiber.StatusOK, sum)
+}
+
+// CreateFile handles POST /v1/connectors/files.
+func (h *Handler) CreateFile(c *fiber.Ctx) error {
+	var in FileSourceInput
+	if !apperr.ReadJSON(c, &in) {
+		return nil
+	}
+	src, err := h.files.Create(c.UserContext(), in)
+	var ie *InputError
+	switch {
+	case errors.As(err, &ie):
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", ie.Error(), "")
+	case err != nil:
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Failed to save source", "")
+	}
+	h.audit.LogCtx(c.UserContext(), "connector.file.created", "file_source", src.ID, map[string]any{"name": src.Name, "folder": src.Folder})
+	return apperr.WriteJSON(c, fiber.StatusCreated, src)
+}
+
+// ListFile handles GET /v1/connectors/files.
+func (h *Handler) ListFile(c *fiber.Ctx) error {
+	list, err := h.files.List(c.UserContext())
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
+	}
+	return apperr.WriteJSON(c, fiber.StatusOK, fiber.Map{"data": list, "enabled": h.files.Enabled()})
+}
+
+// DeleteFile handles DELETE /v1/connectors/files/:id.
+func (h *Handler) DeleteFile(c *fiber.Ctx) error {
+	if err := h.files.Delete(c.UserContext(), c.Params("id")); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Source not found", "id")
+		}
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Failed to delete source", "")
+	}
+	h.audit.LogCtx(c.UserContext(), "connector.file.deleted", "file_source", c.Params("id"), nil)
+	return c.SendStatus(fiber.StatusNoContent)
+}
+
+// RunFile handles POST /v1/connectors/files/:id/run.
+func (h *Handler) RunFile(c *fiber.Ctx) error {
+	sum, err := h.files.RunNow(c.UserContext(), c.Params("id"))
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Source not found", "id")

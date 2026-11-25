@@ -140,8 +140,12 @@ func (r *postgresSubscriptionRepository) ExistsDuplicate(ctx context.Context, cu
 			      date_trunc('month', $3::timestamptz AT TIME ZONE 'UTC')`
 	args := []any{customerID, planID, startDate}
 	if excludeID != "" {
-		query += ` AND id != $4`
+		query += fmt.Sprintf(` AND id != $%d`, len(args)+1)
 		args = append(args, excludeID)
+	}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		query += fmt.Sprintf(` AND project_id = $%d`, len(args)+1)
+		args = append(args, pid)
 	}
 	query += `)`
 
@@ -153,8 +157,8 @@ func (r *postgresSubscriptionRepository) ExistsDuplicate(ctx context.Context, cu
 func (r *postgresSubscriptionRepository) GetLatestPlanVersion(ctx context.Context, planID string) (string, error) {
 	var version string
 	err := r.db.QueryRow(ctx,
-		`SELECT version FROM price_plans WHERE id = $1 ORDER BY created_at DESC LIMIT 1`,
-		planID,
+		`SELECT version FROM price_plans WHERE id = $1 AND ($2 = '' OR project_id = $2) ORDER BY created_at DESC LIMIT 1`,
+		planID, middleware.ProjectIDFromContext(ctx),
 	).Scan(&version)
 	return version, err
 }
@@ -162,8 +166,8 @@ func (r *postgresSubscriptionRepository) GetLatestPlanVersion(ctx context.Contex
 func (r *postgresSubscriptionRepository) PlanVersionExists(ctx context.Context, planID, version string) (bool, error) {
 	var exists bool
 	err := r.db.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM price_plans WHERE id = $1 AND version = $2)`,
-		planID, version,
+		`SELECT EXISTS(SELECT 1 FROM price_plans WHERE id = $1 AND version = $2 AND ($3 = '' OR project_id = $3))`,
+		planID, version, middleware.ProjectIDFromContext(ctx),
 	).Scan(&exists)
 	return exists, err
 }
@@ -171,8 +175,8 @@ func (r *postgresSubscriptionRepository) PlanVersionExists(ctx context.Context, 
 func (r *postgresSubscriptionRepository) GetPlanVersionDeprecatedAt(ctx context.Context, planID, version string) (*time.Time, error) {
 	var deprecatedAt *time.Time
 	err := r.db.QueryRow(ctx,
-		`SELECT deprecated_at FROM price_plans WHERE id=$1 AND version=$2`,
-		planID, version,
+		`SELECT deprecated_at FROM price_plans WHERE id=$1 AND version=$2 AND ($3 = '' OR project_id = $3)`,
+		planID, version, middleware.ProjectIDFromContext(ctx),
 	).Scan(&deprecatedAt)
 	return deprecatedAt, err
 }

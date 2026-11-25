@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/eventstore"
@@ -37,6 +38,9 @@ type EventRepository interface {
 	// if the metric isn't registered; the service then applies the defaults,
 	// since metric pre-registration isn't required at ingest time.
 	GetMetricPolicy(ctx context.Context, projectID, metricKey string) (clockSkewToleranceSeconds int, lateEventPolicy string, kind string, err error)
+	// HardCap returns the hard-cap budget of a customer and metric with this
+	// month's usage, or found=false when there is none.
+	HardCap(ctx context.Context, projectID, customerID, metricKey string, periodStart time.Time) (CapState, bool, error)
 	// QuarantineEvent persists evt (with reason) to quarantined_events instead
 	// of the events table.
 	QuarantineEvent(ctx context.Context, evt domain.Event, reason string) error

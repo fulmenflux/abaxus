@@ -49,7 +49,7 @@ func (r *postgresUsageRepository) GetMetricAggregationType(ctx context.Context, 
 func (r *postgresUsageRepository) ListAggregatesInRange(ctx context.Context, customerID, metricKey string, periodStart, periodEnd time.Time) ([]AggregateRow, error) {
 	q := `SELECT ua.customer_id, ua.metric_key, ua.period_start, ua.period_end, ua.agg_value, ua.event_count, m.aggregation_type
 		 FROM usage_aggregates ua
-		 JOIN metrics m ON m.key = ua.metric_key
+		 JOIN metrics m ON m.key = ua.metric_key AND m.project_id = ua.project_id
 		 WHERE ua.period_start >= $1 AND ua.period_start < $2`
 	args := []any{periodStart, periodEnd}
 	idx := 3

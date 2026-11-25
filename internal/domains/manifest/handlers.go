@@ -90,7 +90,7 @@ func (h *Handler) Apply(c *fiber.Ctx) error {
 		for _, r := range rep.Results {
 			counts[string(r.Action)]++
 		}
-		h.audit.Log("manifest.applied", "project", "", map[string]any{"results": counts})
+		h.audit.LogCtx(c.UserContext(), "manifest.applied", "project", "", map[string]any{"results": counts})
 	}
 	return apperr.WriteJSON(c, status, rep)
 }

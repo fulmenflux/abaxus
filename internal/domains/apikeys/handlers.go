@@ -33,14 +33,17 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	if !apperr.ReadJSON(c, &input) {
 		return nil
 	}
-	if input.KeyType != "publishable" && input.KeyType != "secret" {
-		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
-			"key_type must be 'publishable' or 'secret'", "key_type")
-	}
-
-	prefix := config.APIKeyPrefixSecret
-	if input.KeyType == "publishable" {
+	prefix := ""
+	switch input.KeyType {
+	case "secret":
+		prefix = config.APIKeyPrefixSecret
+	case "publishable":
 		prefix = config.APIKeyPrefixPublishable
+	case "read":
+		prefix = config.APIKeyPrefixReadOnly
+	default:
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"key_type must be 'secret', 'publishable' or 'read'", "key_type")
 	}
 
 	rawBytes := make([]byte, 32)
@@ -69,7 +72,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 		},
 		RawKey: rawKey,
 	}
-	h.audit.Log("api_key.created", "api_key", id, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "api_key.created", "api_key", id, map[string]any{
 		"name":     input.Name,
 		"key_type": input.KeyType,
 	})

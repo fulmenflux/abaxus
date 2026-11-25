@@ -11,6 +11,7 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/idgen"
@@ -34,45 +35,77 @@ type Entry struct {
 	Actor      string
 	Metadata   map[string]any
 	CreatedAt  time.Time
+	// ProjectID owns the entry. Each project has its own hash chain, so a project can read and verify its
+	// own trail without seeing another project's entries.
+	ProjectID string
 }
+
+// DefaultProject owns entries written without a project (instance-level actions, pre-project data).
+const DefaultProject = "proj_default"
 
 // Writer batches audit entries and flushes them to the audit_logs table,
 // hash-chaining each entry to the previous one (ADR-004). lastHash is only
 // ever touched by the Run goroutine — Writer has exactly one writer, so no
 // lock is needed to keep the chain ordered.
 type Writer struct {
-	pool     *pgxpool.Pool
-	log      zerolog.Logger
-	ch       chan Entry
-	doneCh   chan struct{}
-	lastHash string
+	pool   *pgxpool.Pool
+	log    zerolog.Logger
+	ch     chan Entry
+	doneCh chan struct{}
+	// lastHash is the newest hash of each project's chain; it is only touched by the Run goroutine.
+	lastHash map[string]string
 }
 
 // New creates a Writer. Call Run in a goroutine and Stop on shutdown.
 func New(pool *pgxpool.Pool, log zerolog.Logger) *Writer {
 	return &Writer{
-		pool:   pool,
-		log:    log,
-		ch:     make(chan Entry, bufferSize),
-		doneCh: make(chan struct{}),
+		pool:     pool,
+		log:      log,
+		ch:       make(chan Entry, bufferSize),
+		doneCh:   make(chan struct{}),
+		lastHash: map[string]string{},
 	}
 }
 
 // Log enqueues an audit entry. It never blocks: if the buffer is full the entry
 // is dropped and a warning is logged.
 func (w *Writer) Log(eventType, entityType, entityID string, metadata map[string]any) {
-	w.LogAs("system", eventType, entityType, entityID, metadata)
+	w.LogProject(DefaultProject, eventType, entityType, entityID, metadata)
+}
+
+// LogCtx enqueues an entry for the project the request is scoped to (see middleware.WithProjectID).
+// Requests with no project (the master key without X-Project-ID) belong to DefaultProject.
+func (w *Writer) LogCtx(ctx context.Context, eventType, entityType, entityID string, metadata map[string]any) {
+	w.LogProject(projectFromContext(ctx), eventType, entityType, entityID, metadata)
+}
+
+// LogProject enqueues an entry for an explicit project.
+func (w *Writer) LogProject(projectID, eventType, entityType, entityID string, metadata map[string]any) {
+	w.logEntry(projectID, "system", eventType, entityType, entityID, metadata)
 }
 
 // LogAs is like Log but lets callers specify the actor (e.g. an API key ID).
 func (w *Writer) LogAs(actor, eventType, entityType, entityID string, metadata map[string]any) {
+	w.logEntry(DefaultProject, actor, eventType, entityType, entityID, metadata)
+}
+
+func (w *Writer) logEntry(projectID, actor, eventType, entityType, entityID string, metadata map[string]any) {
 	if w == nil {
 		return
 	}
 	if actor == "" {
 		actor = "system"
 	}
+	if projectID == "" {
+		projectID = DefaultProject
+	}
+	// Callers pass strings that point into fasthttp's request buffer (c.Params, c.Query, headers). The entry is
+	// written later, after the buffer was reused, so every string is copied first.
+	projectID, actor = strings.Clone(projectID), strings.Clone(actor)
+	eventType, entityType, entityID = strings.Clone(eventType), strings.Clone(entityType), strings.Clone(entityID)
+	metadata = cloneMap(metadata)
 	e := Entry{
+		ProjectID:  projectID,
 		ID:         idgen.NewULID(),
 		EventType:  eventType,
 		EntityType: entityType,
@@ -95,7 +128,6 @@ func (w *Writer) LogAs(actor, eventType, entityType, entityID string, metadata m
 // After ctx is done it performs one final flush of any remaining entries.
 func (w *Writer) Run(ctx context.Context) {
 	defer close(w.doneCh)
-	w.bootstrapChain(ctx)
 	ticker := time.NewTicker(flushInterval)
 	defer ticker.Stop()
 
@@ -140,18 +172,18 @@ func (w *Writer) Stop() {
 	<-w.doneCh
 }
 
-// bootstrapChain loads the last hash written so far (across restarts), so
-// the chain continues correctly rather than restarting from GenesisHash
-// every time the process restarts. An empty table (or query error, e.g. the
-// table not existing yet on first-ever boot) starts a fresh chain.
-func (w *Writer) bootstrapChain(ctx context.Context) {
-	var h string
-	err := w.pool.QueryRow(ctx, `SELECT hash FROM audit_logs ORDER BY seq DESC LIMIT 1`).Scan(&h)
-	if err != nil {
-		w.lastHash = GenesisHash
-		return
+// chainHead returns the newest hash of a project's chain, reading it from the table the first time the
+// project is seen (so the chain continues across restarts). A project with no entries starts at GenesisHash.
+func (w *Writer) chainHead(ctx context.Context, projectID string) string {
+	if h, ok := w.lastHash[projectID]; ok {
+		return h
 	}
-	w.lastHash = h
+	var h string
+	if err := w.pool.QueryRow(ctx, `SELECT hash FROM audit_logs WHERE project_id = $1 ORDER BY seq DESC LIMIT 1`, projectID).Scan(&h); err != nil {
+		h = GenesisHash
+	}
+	w.lastHash[projectID] = h
+	return h
 }
 
 // writeBatch inserts a slice of entries using pgx CopyFrom for efficiency,
@@ -160,8 +192,12 @@ func (w *Writer) bootstrapChain(ctx context.Context) {
 // (by the caller re-enqueueing, if it chooses to) without forking the chain.
 func (w *Writer) writeBatch(ctx context.Context, entries []Entry) error {
 	rows := make([][]any, 0, len(entries))
-	prevHash := w.lastHash
+	heads := map[string]string{} // working copy: committed to lastHash only after a successful write
 	for _, e := range entries {
+		prevHash, ok := heads[e.ProjectID]
+		if !ok {
+			prevHash = w.chainHead(ctx, e.ProjectID)
+		}
 		var metaJSON []byte
 		if e.Metadata != nil {
 			var err error
@@ -181,20 +217,51 @@ func (w *Writer) writeBatch(ctx context.Context, entries []Entry) error {
 		})
 		rows = append(rows, []any{
 			e.ID, e.EventType, e.EntityType, e.EntityID,
-			e.Actor, metaJSON, createdAt, prevHash, hash,
+			e.Actor, metaJSON, createdAt, prevHash, hash, e.ProjectID,
 		})
-		prevHash = hash
+		heads[e.ProjectID] = hash
 	}
 
 	_, err := w.pool.CopyFrom(
 		ctx,
 		pgx.Identifier{"audit_logs"},
-		[]string{"id", "event_type", "entity_type", "entity_id", "actor", "metadata", "created_at", "prev_hash", "hash"},
+		[]string{"id", "event_type", "entity_type", "entity_id", "actor", "metadata", "created_at", "prev_hash", "hash", "project_id"},
 		pgx.CopyFromRows(rows),
 	)
 	if err != nil {
 		return err
 	}
-	w.lastHash = prevHash
+	for p, h := range heads {
+		w.lastHash[p] = h
+	}
 	return nil
+}
+
+// cloneMap copies a metadata map, including the strings in it (see logEntry).
+func cloneMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[strings.Clone(k)] = cloneValue(v)
+	}
+	return out
+}
+
+func cloneValue(v any) any {
+	switch x := v.(type) {
+	case string:
+		return strings.Clone(x)
+	case map[string]any:
+		return cloneMap(x)
+	case []string:
+		out := make([]string, len(x))
+		for i, s := range x {
+			out[i] = strings.Clone(s)
+		}
+		return out
+	default:
+		return v
+	}
 }

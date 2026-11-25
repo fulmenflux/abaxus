@@ -30,6 +30,8 @@ type Options struct {
 	// request (exactly-once, definitive duplicate answers), false queues them
 	// for the worker.
 	Direct bool
+	// EnforceHardCaps refuses events that would pass a hard-cap budget.
+	EnforceHardCaps bool
 	// Flushers is the number of parallel group-commit loops in direct mode.
 	Flushers int
 }
@@ -38,6 +40,7 @@ type eventService struct {
 	repo        EventRepository
 	metrics     *observability.Metrics
 	policies    *policyCache
+	caps        *capCache // nil unless hard caps are enforced
 	sink        sink
 	horizonDays int
 	now         func() time.Time
@@ -60,6 +63,9 @@ func newEventService(repo EventRepository, metrics *observability.Metrics, opts 
 		svc.sink = &directSink{repo: repo, flushers: opts.Flushers}
 	} else {
 		svc.sink = queueSink{repo: repo}
+	}
+	if opts.EnforceHardCaps {
+		svc.caps = newCapCache(2*time.Second, now, repo.HardCap)
 	}
 	svc.policies = newPolicyCache(ttl, now, func(ctx context.Context, project, metric string) (metricPolicy, error) {
 		skew, late, kind, err := repo.GetMetricPolicy(ctx, project, metric)
@@ -88,9 +94,10 @@ func NewService(app *container.App) EventService {
 		NewRepository(app.EventStore, app.Queue, app.DB),
 		app.Metrics,
 		Options{
-			HorizonDays: app.Cfg.Events.IdempotencyHorizonDays,
-			Direct:      DirectIngest(app),
-			Flushers:    app.Cfg.Events.IngestFlushers,
+			HorizonDays:     app.Cfg.Events.IdempotencyHorizonDays,
+			Direct:          DirectIngest(app),
+			Flushers:        app.Cfg.Events.IngestFlushers,
+			EnforceHardCaps: app.Cfg.Events.EnforceHardCaps,
 		},
 	)
 }

@@ -10,6 +10,7 @@ import (
 
 // InvoiceRepository defines data access operations for the invoices domain.
 type InvoiceRepository interface {
+	CreditStore
 	// GetByID returns an invoice by primary key. Returns pgx.ErrNoRows when not found.
 	GetByID(ctx context.Context, id string) (domain.Invoice, error)
 	// GetByIdempotencyKey returns an existing invoice for the key. Returns pgx.ErrNoRows when absent.
@@ -66,6 +67,14 @@ type InvoiceInsertInput struct {
 }
 
 // InvoiceForCharge holds the fields loaded for charge execution.
+// CreditStore records how much prepaid credit an invoice used.
+type CreditStore interface {
+	// CreditState returns the credit applied and the current attempt number.
+	CreditState(ctx context.Context, invoiceID string) (applied decimal.Decimal, attempt int, err error)
+	// SetCredit records the credit applied and the attempt number.
+	SetCredit(ctx context.Context, invoiceID string, applied decimal.Decimal, attempt int) error
+}
+
 type InvoiceForCharge struct {
 	CustomerID  string
 	Currency    string
@@ -75,6 +84,7 @@ type InvoiceForCharge struct {
 
 // ActiveSubscriptionRow holds subscription fields needed by the auto-invoicing worker.
 type ActiveSubscriptionRow struct {
+	ProjectID  string
 	ID         string
 	CustomerID string
 	StartDate  time.Time

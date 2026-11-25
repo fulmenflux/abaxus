@@ -42,14 +42,7 @@ func (h *Handler) Ingest(c *fiber.Ctx) error {
 	eventID, ingestStatus, err := h.svc.Ingest(c.UserContext(), input)
 	if err != nil {
 		if apiErr, ok := err.(*domain.APIError); ok {
-			status := fiber.StatusInternalServerError
-			switch apiErr.Code {
-			case "VALIDATION_ERROR":
-				status = fiber.StatusBadRequest
-			case "IDEMPOTENCY_CONFLICT":
-				status = fiber.StatusConflict
-			}
-			return c.Status(status).JSON(domain.APIErrorResponse{Error: *apiErr})
+			return c.Status(errorStatus(apiErr.Code)).JSON(domain.APIErrorResponse{Error: *apiErr})
 		}
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error(), "")
 	}

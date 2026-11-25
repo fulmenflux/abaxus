@@ -5,6 +5,7 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/validation"
+	"github.com/shopspring/decimal"
 )
 
 var validModels = map[string]bool{
@@ -30,6 +31,11 @@ func Normalize(plan *domain.PricePlan) *validation.FieldError {
 	for i, ch := range plan.Charges {
 		if ch.Key == "" || ch.MetricKey == "" || ch.Model == "" {
 			return validation.Errorf("charges", fmt.Sprintf("charges[%d]: key, metric_key, and model are required", i))
+		}
+		if ch.TaxRate != "" {
+			if r, err := decimal.NewFromString(ch.TaxRate); err != nil || r.IsNegative() || r.GreaterThan(decimal.NewFromInt(100)) {
+				return validation.Errorf("charges", fmt.Sprintf("charges[%d]: tax_rate must be a percent between 0 and 100", i))
+			}
 		}
 		if !validModels[ch.Model] {
 			return validation.Errorf("charges", fmt.Sprintf("charges[%d]: invalid model '%s'", i, ch.Model))

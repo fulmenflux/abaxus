@@ -553,7 +553,7 @@ paths:
       tags: [Platform]
       summary: Ingest OTLP metrics (JSON)
       description: >
-        OTLP/HTTP with JSON encoding. Delta sums and gauges become events; cumulative sums are refused; histograms are skipped. customer_id and subscription_id attributes name the customer and subscription.
+        OTLP/HTTP with protobuf or JSON encoding (gzip accepted). Delta sums and gauges become events; cumulative sums are refused; histograms are skipped. customer_id and subscription_id attributes name the customer and subscription.
       requestBody:
         content:
           application/json:
@@ -654,7 +654,7 @@ paths:
       tags: [Platform]
       summary: Render an invoice in a format
       description: >
-        template = ubl-peppol-bis3, xrechnung-ubl or html. Answers 422 INVOICE_INCOMPLETE listing exactly what is missing.
+        template = ubl-peppol-bis3, xrechnung-ubl, cii-en16931 or html. Answers 422 INVOICE_INCOMPLETE listing exactly what is missing.
       responses:
         "200":
           description: Success
@@ -676,6 +676,90 @@ paths:
       requestBody:
         content:
           application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/forecast/spend:
+    get:
+      tags: [Platform]
+      summary: Forecast spend for a subscription
+      description: >
+        Prices this month's projected usage with the subscription's own plan version and overrides. Sum and count metrics are extended at the pace so far; the others hold their value. Excludes VAT, discounts and prepaid credit.
+      responses:
+        "200":
+          description: Success
+  /v1/invoices/{id}/credit-notes:
+    post:
+      tags: [Platform]
+      summary: Issue a credit note
+      description: >
+        Credits the whole invoice, or an amount (net of VAT) when given. Own gapless number, names the invoice; a fully credited invoice becomes void. 409 CREDIT_EXCEEDS_INVOICE or INVOICE_NOT_CREDITABLE.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/invoices/{id}/credit-notes:
+    get:
+      tags: [Platform]
+      summary: List an invoice's credit notes
+      description: >
+        Oldest first.
+      responses:
+        "200":
+          description: Success
+  /v1/credit-notes/{id}/render:
+    get:
+      tags: [Platform]
+      summary: Render a credit note
+      description: >
+        template = ubl-peppol-bis3, xrechnung-ubl, cii-en16931 or html. 422 INVOICE_INCOMPLETE lists what is missing.
+      responses:
+        "200":
+          description: Success
+  /v1/connectors/files:
+    post:
+      tags: [Platform]
+      summary: Add a watched folder
+      description: >
+        A sub-folder of the server's file drop root, watched for .ndjson, .jsonl and .json files. 400 when file drop is off.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/connectors/files:
+    get:
+      tags: [Platform]
+      summary: List watched folders
+      description: >
+        Includes `enabled`: whether the server has a file drop root.
+      responses:
+        "200":
+          description: Success
+  /v1/connectors/files/{id}/run:
+    post:
+      tags: [Platform]
+      summary: Check a watched folder now
+      description: >
+        Ingests settled files and moves them to processed/ or failed/.
+      responses:
+        "200":
+          description: Success
+  /v1/import:
+    post:
+      tags: [Platform]
+      summary: Import a project bundle
+      description: >
+        Body is an NDJSON bundle (streamed, up to server.max_import_mb) imported into the caller's project. dry_run=true runs everything and rolls back. 422 with the report when a check fails; 400 BAD_BUNDLE for a damaged, truncated or newer bundle.
+      requestBody:
+        content:
+          application/x-ndjson:
             schema: { type: string }
       responses:
         "200":

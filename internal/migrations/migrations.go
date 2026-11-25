@@ -672,6 +672,10 @@ CREATE TABLE IF NOT EXISTS invoice_counters (
     PRIMARY KEY (project_id, series)
 );
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS number TEXT;
+-- Prepaid credit drawn down when the invoice is charged. credit_attempt numbers
+-- the attempts so each debit reference is unique and a failed card charge can retry.
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS credit_applied DECIMAL(20,6) NOT NULL DEFAULT 0;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS credit_attempt INT NOT NULL DEFAULT 0;
 -- Invoices issued before numbering existed are numbered once, in issue order.
 DO $$
 DECLARE p RECORD; first_n BIGINT; cnt BIGINT;
@@ -691,6 +695,81 @@ BEGIN
     END LOOP;
 END $$;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_number ON invoices (project_id, number) WHERE number IS NOT NULL;
+
+-- ── Credit notes (knowledge/02, M12; decision D7) ────────────────────────────
+-- An issued invoice is never edited or reused. A correction is a credit note
+-- with its own number, from its own gapless series (invoice_counters, series
+-- 'credit_note'), that names the invoice it corrects.
+CREATE TABLE IF NOT EXISTS credit_notes (
+    id           TEXT PRIMARY KEY,
+    project_id   TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id),
+    number       TEXT NOT NULL,
+    invoice_id   TEXT NOT NULL REFERENCES invoices(id),
+    customer_id  TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    currency     TEXT NOT NULL,
+    period_start TIMESTAMPTZ NOT NULL,
+    period_end   TIMESTAMPTZ NOT NULL,
+    lines        JSONB NOT NULL,
+    net_amount   DECIMAL(20,6) NOT NULL CHECK (net_amount > 0),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_credit_notes_number ON credit_notes (project_id, number);
+CREATE INDEX IF NOT EXISTS idx_credit_notes_invoice ON credit_notes (invoice_id);
+
+-- ── File drop connector ──────────────────────────────────────────────────────
+-- A folder under events.file_drop_root that is watched for .ndjson, .jsonl and
+-- .json files. folder is a single name, never a path, and is unique across
+-- projects because files are moved out of it once read.
+CREATE TABLE IF NOT EXISTS file_sources (
+    id               TEXT PRIMARY KEY,
+    project_id       TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id),
+    name             TEXT NOT NULL,
+    folder           TEXT NOT NULL UNIQUE,
+    mapping          JSONB NOT NULL,
+    interval_seconds INT NOT NULL DEFAULT 10 CHECK (interval_seconds >= 2),
+    active           BOOLEAN NOT NULL DEFAULT true,
+    last_run_at      TIMESTAMPTZ,
+    last_error       TEXT,
+    last_files       INT NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (project_id, name)
+);
+
+-- ── Identifiers are unique per project ───────────────────────────────────────
+-- Metric keys, plan ids and customer ids belong to a project: two projects may both have "llm_tokens"
+-- or "cust_acme", and one project can never learn that another uses an id (no cross-project 409).
+-- Foreign keys to customers(id) cannot survive that, so the child tables carry the project instead.
+ALTER TABLE customer_logos  ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
+ALTER TABLE payment_methods ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
+DO $$
+DECLARE r record;
+BEGIN
+    FOR r IN SELECT conrelid::regclass AS tbl, conname FROM pg_constraint
+              WHERE contype = 'f' AND confrelid = 'customers'::regclass LOOP
+        EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', r.tbl, r.conname);
+    END LOOP;
+
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint WHERE conrelid = 'customers'::regclass AND contype = 'p') = 1 THEN
+        UPDATE customer_logos  l SET project_id = c.project_id FROM customers c WHERE c.id = l.customer_id;
+        UPDATE payment_methods p SET project_id = c.project_id FROM customers c WHERE c.id = p.customer_id;
+        ALTER TABLE customers DROP CONSTRAINT customers_pkey;
+        ALTER TABLE customers ADD PRIMARY KEY (project_id, id);
+    END IF;
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint WHERE conrelid = 'customer_logos'::regclass AND contype = 'p') = 1 THEN
+        ALTER TABLE customer_logos DROP CONSTRAINT customer_logos_pkey;
+        ALTER TABLE customer_logos ADD PRIMARY KEY (project_id, customer_id);
+    END IF;
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint WHERE conrelid = 'metrics'::regclass AND contype = 'p') = 1 THEN
+        ALTER TABLE metrics DROP CONSTRAINT metrics_pkey;
+        ALTER TABLE metrics ADD PRIMARY KEY (project_id, key);
+    END IF;
+    IF (SELECT array_length(conkey, 1) FROM pg_constraint WHERE conrelid = 'price_plans'::regclass AND contype = 'p') = 2 THEN
+        ALTER TABLE price_plans DROP CONSTRAINT price_plans_pkey;
+        ALTER TABLE price_plans ADD PRIMARY KEY (project_id, id, version);
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_payment_methods_project_customer ON payment_methods (project_id, customer_id);
 `
 
 // Run executes all DDL migrations idempotently.

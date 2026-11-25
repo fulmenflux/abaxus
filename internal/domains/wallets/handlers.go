@@ -35,6 +35,9 @@ type postingBody struct {
 // Get handles GET /v1/wallets/:customer_id.
 func (h *Handler) Get(c *fiber.Ctx) error {
 	w, err := h.svc.Get(c.UserContext(), c.Params("customer_id"), 50)
+	if errors.Is(err, ErrCustomerNotFound) {
+		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Customer not found", "customer_id")
+	}
 	if err != nil {
 		h.log.Error().Err(err).Msg("get wallet")
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Query failed", "")
@@ -60,6 +63,8 @@ func (h *Handler) post(c *fiber.Ctx, auditEvent string, do func(ctx context.Cont
 	customer := c.Params("customer_id")
 	e, idem, err := do(c.UserContext(), customer, Posting{Amount: amount, Currency: b.Currency, Reference: b.Reference, Note: b.Note})
 	switch {
+	case errors.Is(err, ErrCustomerNotFound):
+		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Customer not found", "customer_id")
 	case errors.Is(err, ErrInsufficient):
 		return apperr.WriteError(c, fiber.StatusPaymentRequired, "INSUFFICIENT_BALANCE", "Balance is smaller than the amount", "amount")
 	case errors.Is(err, ErrReferenceReused):
@@ -71,7 +76,7 @@ func (h *Handler) post(c *fiber.Ctx, auditEvent string, do func(ctx context.Cont
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Failed to post entry", "")
 	}
 	if !idem {
-		h.audit.Log(auditEvent, "wallet", customer, map[string]any{"amount": e.Amount.String(), "currency": e.Currency, "reference": e.Reference})
+		h.audit.LogCtx(c.UserContext(), auditEvent, "wallet", customer, map[string]any{"amount": e.Amount.String(), "currency": e.Currency, "reference": e.Reference})
 	}
 	status := fiber.StatusCreated
 	if idem {
