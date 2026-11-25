@@ -47,7 +47,7 @@ type EventStore interface {
 
 	// InvalidateAggregates removes stale aggregate rows for a specific customer,
 	// metric, and billing period — used by the backfill path.
-	InvalidateAggregates(ctx context.Context, customerID, metricKey string, periodStart time.Time) error
+	InvalidateAggregates(ctx context.Context, projectID, customerID, metricKey string, periodStart time.Time) error
 
 	// ListEvents returns events matching the filter. The caller requests Limit+1
 	// rows and uses the extra row to detect HasMore.

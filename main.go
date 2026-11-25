@@ -9,10 +9,13 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/abaxus/abaxus-api/internal/audit"
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/container"
+	"github.com/abaxus/abaxus-api/internal/domains/budgets"
+	connectorsdomain "github.com/abaxus/abaxus-api/internal/domains/connectors"
 	"github.com/abaxus/abaxus-api/internal/domains/invoices"
 	"github.com/abaxus/abaxus-api/internal/domains/subscriptions"
 	"github.com/abaxus/abaxus-api/internal/eventstore"
@@ -220,6 +223,20 @@ func main() {
 	go func() {
 		defer wg.Done()
 		webhookDeliveryWorker.Start(ctx)
+	}()
+
+	sqlSources := connectorsdomain.New(app).SQL()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sqlSources.Run(ctx)
+	}()
+
+	budgetAlerts := budgets.NewService(app.DB, app.Webhooks, logger)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		budgetAlerts.Run(ctx, 30*time.Second)
 	}()
 
 	// ── HTTP server ───────────────────────────────────────────────────────────

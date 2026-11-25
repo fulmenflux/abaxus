@@ -34,45 +34,8 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	if err := json.Unmarshal(body, &plan); err != nil {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "Invalid JSON", "")
 	}
-	if plan.ID == "" {
-		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "id is required", "id")
-	}
-	if plan.Version == "" {
-		plan.Version = "1"
-	}
-	if plan.Currency == "" {
-		plan.Currency = "USD"
-	}
-
-	validModels := map[string]bool{
-		"per_unit": true, "tiered": true, "volume": true,
-		"package": true, "flat_fee": true, "matrix": true, "custom_formula": true,
-	}
-	for i, ch := range plan.Charges {
-		if ch.Key == "" || ch.MetricKey == "" || ch.Model == "" {
-			return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
-				fmt.Sprintf("charges[%d]: key, metric_key, and model are required", i), "charges")
-		}
-		if !validModels[ch.Model] {
-			return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
-				fmt.Sprintf("charges[%d]: invalid model '%s'", i, ch.Model), "charges")
-		}
-	}
-
-	validTypes := map[string]bool{"boolean": true, "limit": true, "custom": true}
-	for i, e := range plan.Entitlements {
-		if e.FeatureKey == "" {
-			return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
-				fmt.Sprintf("entitlements[%d]: feature_key is required", i), "entitlements")
-		}
-		if !validTypes[e.Type] {
-			return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
-				fmt.Sprintf("entitlements[%d]: type must be boolean, limit, or custom", i), "entitlements")
-		}
-		if len(e.Value) == 0 || string(e.Value) == "null" {
-			return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
-				fmt.Sprintf("entitlements[%d]: value is required", i), "entitlements")
-		}
+	if fe := Normalize(&plan); fe != nil {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", fe.Message, fe.Field)
 	}
 
 	if err := h.repo.Insert(c.UserContext(), plan, body); err != nil {

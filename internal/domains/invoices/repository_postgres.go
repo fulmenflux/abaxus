@@ -22,12 +22,15 @@ func NewPostgresRepository(db *pgxpool.Pool) InvoiceRepository {
 	return &postgresInvoiceRepository{db: db}
 }
 
-const invoiceSelectCols = `id, customer_id, period_start, period_end, currency, total_amount, status, source, billings, created_at`
+const invoiceSelectCols = `id, COALESCE(number,''), customer_id, period_start, period_end, currency, total_amount, status, source, billings, created_at`
 
 func (r *postgresInvoiceRepository) GetByID(ctx context.Context, id string) (domain.Invoice, error) {
-	row := r.db.QueryRow(ctx,
-		`SELECT `+invoiceSelectCols+` FROM invoices WHERE id = $1`, id)
-	return scanInvoice(row)
+	q, args := `SELECT `+invoiceSelectCols+` FROM invoices WHERE id = $1`, []any{id}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		q += ` AND project_id = $2`
+		args = append(args, pid)
+	}
+	return scanInvoice(r.db.QueryRow(ctx, q, args...))
 }
 
 func (r *postgresInvoiceRepository) GetByIdempotencyKey(ctx context.Context, key string) (domain.Invoice, error) {
@@ -92,14 +95,7 @@ func (r *postgresInvoiceRepository) Insert(ctx context.Context, inp InvoiceInser
 	if projectID == "" {
 		projectID = "proj_default"
 	}
-	_, err := r.db.Exec(ctx,
-		`INSERT INTO invoices
-		   (id, customer_id, period_start, period_end, currency, total_amount, status, source, billings, created_at, idempotency_key, project_id)
-		 VALUES ($1,$2,$3,$4,$5,$6,'issued',$7,$8,$9,$10,$11)
-		 ON CONFLICT (idempotency_key) DO NOTHING`,
-		invID, inp.CustomerID, inp.PeriodStart, inp.PeriodEnd,
-		inp.Currency, inp.Total, inp.Source, billingsJSON, now, inp.IdempotencyKey, projectID,
-	)
+	number, err := r.insertNumbered(ctx, invID, projectID, now, inp, billingsJSON)
 	if err != nil {
 		return domain.Invoice{}, err
 	}
@@ -110,6 +106,7 @@ func (r *postgresInvoiceRepository) Insert(ctx context.Context, inp InvoiceInser
 	}
 	return domain.Invoice{
 		ID:          invID,
+		Number:      number,
 		CustomerID:  inp.CustomerID,
 		PeriodStart: inp.PeriodStart,
 		PeriodEnd:   inp.PeriodEnd,
@@ -251,7 +248,7 @@ func scanInvoice(row rowScanner) (domain.Invoice, error) {
 	var inv domain.Invoice
 	var billingsJSON json.RawMessage
 	err := row.Scan(
-		&inv.ID, &inv.CustomerID,
+		&inv.ID, &inv.Number, &inv.CustomerID,
 		&inv.PeriodStart, &inv.PeriodEnd,
 		&inv.Currency, &inv.TotalAmount,
 		&inv.Status, &inv.Source,
@@ -284,3 +281,47 @@ func (r *postgresInvoiceRepository) ListActiveSubscriptionsForAutoInvoicing(ctx 
 	}
 	return subs, rows.Err()
 }
+// insertNumbered inserts the invoice and gives it the next number of the
+// project's series in one transaction. The counter row is locked until commit,
+// so numbers are handed out one at a time with no gaps: a failed or duplicate
+// insert rolls the counter back with it. When the idempotency key already
+// exists nothing is inserted and no number is used; number is then "".
+func (r *postgresInvoiceRepository) insertNumbered(ctx context.Context, invID, projectID string, now time.Time,
+	inp InvoiceInsertInput, billingsJSON []byte) (string, error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO invoices
+		   (id, customer_id, period_start, period_end, currency, total_amount, status, source, billings, created_at, idempotency_key, project_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,'issued',$7,$8,$9,$10,$11)
+		 ON CONFLICT (idempotency_key) DO NOTHING`,
+		invID, inp.CustomerID, inp.PeriodStart, inp.PeriodEnd,
+		inp.Currency, inp.Total, inp.Source, billingsJSON, now, inp.IdempotencyKey, projectID,
+	)
+	if err != nil {
+		return "", err
+	}
+	if tag.RowsAffected() == 0 {
+		return "", nil
+	}
+
+	var n int64
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO invoice_counters (project_id, series, next_value) VALUES ($1, 'invoice', 2)
+		ON CONFLICT (project_id, series) DO UPDATE SET next_value = invoice_counters.next_value + 1
+		RETURNING next_value - 1`, projectID).Scan(&n); err != nil {
+		return "", err
+	}
+	number := FormatInvoiceNumber(n)
+	if _, err := tx.Exec(ctx, `UPDATE invoices SET number = $2 WHERE id = $1`, invID, number); err != nil {
+		return "", err
+	}
+	return number, tx.Commit(ctx)
+}
+
+// FormatInvoiceNumber is the printed form of the nth number in the series.
+func FormatInvoiceNumber(n int64) string { return fmt.Sprintf("INV-%06d", n) }

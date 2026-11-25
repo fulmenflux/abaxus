@@ -8,18 +8,27 @@ import (
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domains/apikeys"
 	"github.com/abaxus/abaxus-api/internal/domains/auditlogs"
+	"github.com/abaxus/abaxus-api/internal/domains/budgets"
+	connectorsd "github.com/abaxus/abaxus-api/internal/domains/connectors"
 	"github.com/abaxus/abaxus-api/internal/domains/customers"
+	"github.com/abaxus/abaxus-api/internal/domains/decisions"
+	"github.com/abaxus/abaxus-api/internal/domains/einvoicing"
 	"github.com/abaxus/abaxus-api/internal/domains/entitlements"
 	"github.com/abaxus/abaxus-api/internal/domains/events"
 	"github.com/abaxus/abaxus-api/internal/domains/health"
+	"github.com/abaxus/abaxus-api/internal/domains/ingest"
 	"github.com/abaxus/abaxus-api/internal/domains/invoices"
+	"github.com/abaxus/abaxus-api/internal/domains/manifest"
+	"github.com/abaxus/abaxus-api/internal/domains/mcp"
 	domainmetrics "github.com/abaxus/abaxus-api/internal/domains/metrics"
+	"github.com/abaxus/abaxus-api/internal/domains/portabilityapi"
 	"github.com/abaxus/abaxus-api/internal/domains/priceplans"
 	"github.com/abaxus/abaxus-api/internal/domains/pricing"
 	"github.com/abaxus/abaxus-api/internal/domains/projects"
 	"github.com/abaxus/abaxus-api/internal/domains/settings"
 	"github.com/abaxus/abaxus-api/internal/domains/subscriptions"
 	"github.com/abaxus/abaxus-api/internal/domains/usage"
+	"github.com/abaxus/abaxus-api/internal/domains/wallets"
 	"github.com/abaxus/abaxus-api/internal/domains/webhooks"
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/gofiber/fiber/v2"
@@ -65,6 +74,15 @@ func Build(app *container.App) *fiber.App {
 	entitlementsH := entitlements.New(app)
 	projectsH := projects.New(app)
 	webhooksH := webhooks.New(app)
+	ingestH := ingest.New(app)
+	manifestH := manifest.New(app)
+	exportH := portabilityapi.New(app)
+	mcpServer := mcp.NewServer("abaxus", "1", mcp.Tools(app))
+	einvoicingH := einvoicing.New(app)
+	connectorsH := connectorsd.New(app)
+	budgetsH, budgetsSvc := budgets.New(app)
+	walletsH := wallets.New(app)
+	decisionsH := decisions.New(app, budgetsSvc, wallets.NewService(app.DB))
 
 	fiberApp.Get("/health", healthH.Live)
 	fiberApp.Get("/health/ready", healthH.Ready)
@@ -75,6 +93,8 @@ func Build(app *container.App) *fiber.App {
 
 	v1.Post("/events", eventsH.Ingest)
 	v1.Post("/events/batch", eventsH.IngestBatch)
+	v1.Post("/events/lines", connectorsH.Lines)
+	v1.Post("/otlp/v1/metrics", connectorsH.OTLPMetrics)
 
 	sec := v1.Group("", middleware.RequireSecret)
 
@@ -124,6 +144,8 @@ func Build(app *container.App) *fiber.App {
 	sec.Post("/invoices/bulk", invoicesH.BulkCreate)
 	sec.Get("/invoices", invoicesH.List)
 	sec.Get("/invoices/:id", invoicesH.Get)
+	sec.Get("/invoice-templates", einvoicingH.Templates)
+	sec.Get("/invoices/:id/render", einvoicingH.Render)
 	sec.Get("/invoices/:id/events", invoicesH.ListEvents)
 	sec.Post("/invoices/:id/send-email", invoicesH.SendEmail)
 	sec.Post("/invoices/:id/email-viewed", invoicesH.MarkEmailViewed)
@@ -133,6 +155,31 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/settings", settingsH.List)
 	sec.Get("/settings/:section/:page", settingsH.Get)
 	sec.Put("/settings/:section/:page", settingsH.Upsert)
+
+	sec.Post("/connectors/sql", connectorsH.CreateSQL)
+	sec.Get("/connectors/sql", connectorsH.ListSQL)
+	sec.Delete("/connectors/sql/:id", connectorsH.DeleteSQL)
+	sec.Post("/connectors/sql/:id/run", connectorsH.RunSQL)
+
+	sec.Get("/export", exportH.Export)
+	sec.Post("/mcp", mcpServer.Handle)
+	sec.Get("/mcp", func(c *fiber.Ctx) error { return c.SendStatus(fiber.StatusMethodNotAllowed) })
+
+	sec.Post("/budgets", budgetsH.Upsert)
+	sec.Get("/budgets", budgetsH.List)
+	sec.Get("/budgets/forecast", budgetsH.Forecast)
+	sec.Delete("/budgets/:id", budgetsH.Delete)
+	sec.Get("/wallets/:customer_id", walletsH.Get)
+	sec.Post("/wallets/:customer_id/grant", walletsH.Grant)
+	sec.Post("/wallets/:customer_id/debit", walletsH.Debit)
+	sec.Post("/decisions/check", decisionsH.Check)
+
+	sec.Post("/manifest/apply", manifestH.Apply)
+	sec.Get("/manifest", manifestH.Export)
+
+	sec.Get("/ingest/status", ingestH.Status)
+	sec.Get("/ingest/anomalies", ingestH.Anomalies)
+	sec.Get("/ingest/quarantine", ingestH.Quarantine)
 
 	sec.Get("/audit-logs", auditLogsH.List)
 	sec.Get("/audit-logs/export", auditLogsH.Export)

@@ -117,3 +117,13 @@ func canonicalJSON(raw json.RawMessage) string {
 	}
 	return string(b)
 }
+
+// PayloadHashOf is the content fingerprint of a stored event, computed the
+// same way as at ingest. Import uses it so an imported event conflicts with
+// a later re-send exactly as the original would have.
+func PayloadHashOf(e domain.Event) string {
+	return payloadHash(domain.EventInput{
+		Type: e.Type, Subject: e.Subject,
+		Data: domain.EventData{SubscriptionID: e.Data.SubscriptionID, Value: e.Data.Value, Properties: e.Data.Properties},
+	})
+}

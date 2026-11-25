@@ -95,7 +95,7 @@ func (r *eventRepository) writeDirectLegacy(ctx context.Context, evts []domain.E
 		}
 		res.Inserted++
 		if mode == eventstore.WriteBackfill {
-			if err := r.store.InvalidateAggregates(ctx, e.Subject, e.Type, eventstore.PeriodStart(e)); err != nil {
+			if err := r.store.InvalidateAggregates(ctx, e.ProjectID, e.Subject, e.Type, eventstore.PeriodStart(e)); err != nil {
 				return res, err
 			}
 		}

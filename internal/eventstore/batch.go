@@ -281,7 +281,7 @@ func insertEvents(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode Writ
 			FROM input i JOIN ins ON ins.seq = i.seq
 			GROUP BY i.subject, i.type, i.period_start
 			ORDER BY i.subject, i.type, i.period_start
-			ON CONFLICT (customer_id, metric_key, period_start) DO UPDATE
+			ON CONFLICT (project_id, customer_id, metric_key, period_start) DO UPDATE
 			SET agg_value   = usage_aggregates.agg_value + EXCLUDED.agg_value,
 			    event_count = usage_aggregates.event_count + EXCLUDED.event_count,
 			    updated_at  = now()
@@ -294,8 +294,8 @@ func insertEvents(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode Writ
 	case WriteBackfill:
 		err := tx.QueryRow(ctx, input+`, inv AS (
 			DELETE FROM usage_aggregates ua
-			USING (SELECT DISTINCT i.subject, i.type, i.period_start FROM input i JOIN ins ON ins.seq = i.seq) d
-			WHERE ua.customer_id = d.subject AND ua.metric_key = d.type AND ua.period_start = d.period_start
+			USING (SELECT DISTINCT i.project_id, i.subject, i.type, i.period_start FROM input i JOIN ins ON ins.seq = i.seq) d
+			WHERE ua.project_id = d.project_id AND ua.customer_id = d.subject AND ua.metric_key = d.type AND ua.period_start = d.period_start
 			RETURNING 1
 		)
 		SELECT (SELECT count(*) FROM ins), (SELECT count(*) FROM inv)`, args...).Scan(&inserted, new(int))
