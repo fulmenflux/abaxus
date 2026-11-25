@@ -64,7 +64,7 @@ func seedPaymentProcessingSettings(t *testing.T, pool *pgxpool.Pool, settings ma
 	_, err = pool.Exec(context.Background(),
 		`INSERT INTO settings (section_name, page_name, settings)
 		 VALUES ('integrations', 'payment_processing', $1)
-		 ON CONFLICT (section_name, page_name) DO UPDATE SET settings = $1`, raw)
+		 ON CONFLICT (section_name, page_name, project_id) DO UPDATE SET settings = $1`, raw)
 	require.NoError(t, err)
 }
 

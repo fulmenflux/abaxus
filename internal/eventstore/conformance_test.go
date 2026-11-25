@@ -152,7 +152,7 @@ func runConformanceSuite(t *testing.T, store EventStore) {
 
 	t.Run("InvalidateAggregates is callable", func(t *testing.T) {
 		periodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-		require.NoError(t, store.InvalidateAggregates(ctx, "cust-agg", "conformance_metric", periodStart))
+		require.NoError(t, store.InvalidateAggregates(ctx, "proj_default", "cust-agg", "conformance_metric", periodStart))
 	})
 
 	t.Run("ListEvents returns ingested events matching the filter", func(t *testing.T) {

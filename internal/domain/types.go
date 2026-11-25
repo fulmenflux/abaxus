@@ -619,7 +619,10 @@ type InvoiceSubscriptionBilling struct {
 }
 
 type Invoice struct {
-	ID          string                       `json:"id"`
+	ID string `json:"id"`
+	// Number is the legal invoice number, assigned once when the invoice is
+	// issued, from one gapless series per project. Never reused.
+	Number      string                       `json:"number,omitempty"`
 	CustomerID  string                       `json:"customer_id"`
 	PeriodStart time.Time                    `json:"period_start"`
 	PeriodEnd   time.Time                    `json:"period_end"`

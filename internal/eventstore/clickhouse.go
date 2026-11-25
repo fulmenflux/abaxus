@@ -91,8 +91,8 @@ func (s *ClickhouseStore) DeleteExpiredIdempotencyKeys(ctx context.Context, cuto
 }
 
 // InvalidateAggregates delegates to the companion meta store.
-func (s *ClickhouseStore) InvalidateAggregates(ctx context.Context, customerID, metricKey string, periodStart time.Time) error {
-	return s.meta.InvalidateAggregates(ctx, customerID, metricKey, periodStart)
+func (s *ClickhouseStore) InvalidateAggregates(ctx context.Context, projectID, customerID, metricKey string, periodStart time.Time) error {
+	return s.meta.InvalidateAggregates(ctx, projectID, customerID, metricKey, periodStart)
 }
 
 // ListEvents reads from the ClickHouse events table. ClickHouse is optimised

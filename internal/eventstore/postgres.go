@@ -29,13 +29,13 @@ func (s *PostgresStore) Ingest(ctx context.Context, evt domain.Event) (bool, err
 func (s *PostgresStore) UpsertAggregate(ctx context.Context, evt domain.Event, periodStart, periodEnd time.Time) error {
 	_, err := s.db.Exec(ctx,
 		`INSERT INTO usage_aggregates
-		 (customer_id, metric_key, period_start, period_end, agg_value, event_count, updated_at)
-		 VALUES ($1,$2,$3,$4,$5,1,NOW())
-		 ON CONFLICT (customer_id, metric_key, period_start) DO UPDATE
+		 (customer_id, metric_key, period_start, period_end, agg_value, event_count, updated_at, project_id)
+		 VALUES ($1,$2,$3,$4,$5,1,NOW(),$6)
+		 ON CONFLICT (project_id, customer_id, metric_key, period_start) DO UPDATE
 		 SET agg_value   = usage_aggregates.agg_value + EXCLUDED.agg_value,
 		     event_count = usage_aggregates.event_count + 1,
 		     updated_at  = NOW()`,
-		evt.Subject, evt.Type, periodStart, periodEnd, evt.Data.Value,
+		evt.Subject, evt.Type, periodStart, periodEnd, evt.Data.Value, projectOrDefault(evt.ProjectID),
 	)
 	return err
 }
@@ -70,10 +70,10 @@ func (s *PostgresStore) DeleteExpiredIdempotencyKeys(ctx context.Context, cutoff
 	return tag.RowsAffected(), nil
 }
 
-func (s *PostgresStore) InvalidateAggregates(ctx context.Context, customerID, metricKey string, periodStart time.Time) error {
+func (s *PostgresStore) InvalidateAggregates(ctx context.Context, projectID, customerID, metricKey string, periodStart time.Time) error {
 	_, err := s.db.Exec(ctx,
-		`DELETE FROM usage_aggregates WHERE customer_id = $1 AND metric_key = $2 AND period_start = $3`,
-		customerID, metricKey, periodStart,
+		`DELETE FROM usage_aggregates WHERE project_id = $1 AND customer_id = $2 AND metric_key = $3 AND period_start = $4`,
+		projectOrDefault(projectID), customerID, metricKey, periodStart,
 	)
 	return err
 }

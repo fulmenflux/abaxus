@@ -392,7 +392,38 @@ ALTER TABLE invoices             ADD COLUMN IF NOT EXISTS project_id TEXT NOT NU
 ALTER TABLE invoice_events       ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
 ALTER TABLE entitlement_definitions ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
 ALTER TABLE usage_aggregates     ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default';
+
+-- Two projects may use the same customer id and metric key, so the aggregate
+-- row is identified within a project. Replaces the original
+-- (customer_id, metric_key, period_start) key; skipped when already replaced.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+        WHERE i.indrelid = 'usage_aggregates'::regclass AND i.indisprimary AND a.attname = 'project_id'
+    ) THEN
+        ALTER TABLE usage_aggregates DROP CONSTRAINT usage_aggregates_pkey;
+        ALTER TABLE usage_aggregates ADD PRIMARY KEY (project_id, customer_id, metric_key, period_start);
+    END IF;
+END $$;
 ALTER TABLE settings             ADD COLUMN IF NOT EXISTS project_id TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id);
+
+-- Settings belong to a project, and the upsert targets
+-- (section_name, page_name, project_id). The original key did not include the
+-- project, so every save failed with "no unique constraint matches". Replaced
+-- once; skipped when the key already contains project_id.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+        WHERE i.indrelid = 'settings'::regclass AND i.indisprimary AND a.attname = 'project_id'
+    ) THEN
+        ALTER TABLE settings DROP CONSTRAINT settings_pkey;
+        ALTER TABLE settings ADD PRIMARY KEY (project_id, section_name, page_name);
+    END IF;
+END $$;
 
 -- Composite indexes for efficient per-project queries on high-volume tables.
 -- events.project_id is declared directly in the CREATE TABLE above (ADR-005 rebuild).
@@ -563,6 +594,103 @@ DROP INDEX IF EXISTS idx_events_time;
 DROP INDEX IF EXISTS idx_events_subscription;
 CREATE INDEX IF NOT EXISTS idx_events_outcome_type ON events ((properties->>'outcome_type'), event_time)
     WHERE (properties->>'outcome_type') IS NOT NULL;
+
+-- ── Budgets, alerts and prepaid wallets (knowledge/02: M8, S1) ───────────────
+-- A budget is a usage limit for one customer and metric per calendar month.
+-- thresholds are percentages; an alert fires once per threshold per month
+-- (budget_alerts primary key). hard_cap asks callers of the decision API to
+-- deny once the limit is reached.
+CREATE TABLE IF NOT EXISTS budgets (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id),
+    customer_id TEXT NOT NULL,
+    metric_key  TEXT NOT NULL,
+    limit_value DECIMAL(20,10) NOT NULL CHECK (limit_value > 0),
+    thresholds  INT[] NOT NULL DEFAULT '{50,80,100}',
+    hard_cap    BOOLEAN NOT NULL DEFAULT false,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (project_id, customer_id, metric_key)
+);
+CREATE TABLE IF NOT EXISTS budget_alerts (
+    budget_id    TEXT NOT NULL REFERENCES budgets(id) ON DELETE CASCADE,
+    period_start TIMESTAMPTZ NOT NULL,
+    threshold    INT NOT NULL,
+    usage_value  DECIMAL(20,10) NOT NULL,
+    fired_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (budget_id, period_start, threshold)
+);
+
+-- The wallet balance is the sum of its ledger. The ledger is append-only:
+-- grants are positive, debits negative, corrections are new rows. A reference
+-- makes a grant or debit idempotent per project and customer.
+CREATE TABLE IF NOT EXISTS wallet_ledger (
+    id          BIGSERIAL PRIMARY KEY,
+    project_id  TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id),
+    customer_id TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('grant', 'debit', 'adjustment')),
+    amount      DECIMAL(20,6) NOT NULL CHECK (amount <> 0),
+    currency    TEXT NOT NULL DEFAULT 'EUR',
+    reference   TEXT,
+    note        TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_ledger_reference
+    ON wallet_ledger (project_id, customer_id, reference) WHERE reference IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_wallet_ledger_customer ON wallet_ledger (project_id, customer_id, id DESC);
+
+-- ── SQL connector (knowledge/02, S5) ─────────────────────────────────────────
+-- A saved query against another database, polled on an interval. The
+-- connection string is stored encrypted. cursor_value is the position of the
+-- last row read, as text.
+CREATE TABLE IF NOT EXISTS sql_sources (
+    id               TEXT PRIMARY KEY,
+    project_id       TEXT NOT NULL DEFAULT 'proj_default' REFERENCES projects(id),
+    name             TEXT NOT NULL,
+    dsn_enc          TEXT NOT NULL,
+    query            TEXT NOT NULL,
+    cursor_column    TEXT NOT NULL,
+    mapping          JSONB NOT NULL,
+    interval_seconds INT NOT NULL DEFAULT 60 CHECK (interval_seconds >= 5),
+    batch_size       INT NOT NULL DEFAULT 1000 CHECK (batch_size BETWEEN 1 AND 10000),
+    cursor_value     TEXT,
+    active           BOOLEAN NOT NULL DEFAULT true,
+    last_run_at      TIMESTAMPTZ,
+    last_error       TEXT,
+    last_rows        BIGINT NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (project_id, name)
+);
+
+-- ── Legal invoice numbers (knowledge/02, D7) ─────────────────────────────────
+-- One continuous series per project. The number is assigned in the issuing
+-- transaction under the counter row's lock, so there are no gaps, and it is
+-- never reused (a voided invoice keeps its number).
+CREATE TABLE IF NOT EXISTS invoice_counters (
+    project_id TEXT NOT NULL,
+    series     TEXT NOT NULL,
+    next_value BIGINT NOT NULL DEFAULT 1,
+    PRIMARY KEY (project_id, series)
+);
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS number TEXT;
+-- Invoices issued before numbering existed are numbered once, in issue order.
+DO $$
+DECLARE p RECORD; first_n BIGINT; cnt BIGINT;
+BEGIN
+    FOR p IN SELECT DISTINCT project_id FROM invoices WHERE number IS NULL LOOP
+        SELECT next_value INTO first_n FROM invoice_counters WHERE project_id = p.project_id AND series = 'invoice';
+        IF first_n IS NULL THEN first_n := 1; END IF;
+        WITH numbered AS (
+            SELECT id, first_n - 1 + row_number() OVER (ORDER BY created_at, id) AS n
+              FROM invoices WHERE project_id = p.project_id AND number IS NULL
+        )
+        UPDATE invoices i SET number = 'INV-' || lpad(numbered.n::text, 6, '0')
+          FROM numbered WHERE i.id = numbered.id;
+        GET DIAGNOSTICS cnt = ROW_COUNT;
+        INSERT INTO invoice_counters (project_id, series, next_value) VALUES (p.project_id, 'invoice', first_n + cnt)
+        ON CONFLICT (project_id, series) DO UPDATE SET next_value = first_n + cnt;
+    END LOOP;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_number ON invoices (project_id, number) WHERE number IS NOT NULL;
 `
 
 // Run executes all DDL migrations idempotently.

@@ -53,6 +53,10 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	id := idgen.NewULID()
 
 	projectID := middleware.ProjectIDFromContext(c.UserContext())
+	if projectID == "" {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
+			"API keys belong to a project: select one (X-Project-ID header)", "project_id")
+	}
 	if err := h.repo.Insert(c.UserContext(), id, input.Name, prefix, hash, input.KeyType, projectID); err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Failed to store key", "")

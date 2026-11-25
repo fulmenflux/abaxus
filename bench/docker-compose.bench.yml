@@ -64,6 +64,8 @@ services:
       PORT: "8080"
       LOG_LEVEL: warn
       MAX_BATCH_SIZE: "1000"
+      # Browser origin allowed to call the API (the UI dev server).
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       # Tunables swept by bench/README.md; override from the shell, e.g.
       #   INGEST_FLUSHERS=8 docker compose -f bench/docker-compose.bench.yml up -d api
       INGEST_MODE: ${INGEST_MODE:-auto}
