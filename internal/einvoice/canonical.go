@@ -40,18 +40,40 @@ type Seller struct {
 
 // Line is one invoice line.
 type Line struct {
-	ID        int
-	Name      string
-	Quantity  decimal.Decimal
-	UnitPrice decimal.Decimal
-	NetAmount decimal.Decimal
-	UnitCode  string // UN/ECE Recommendation 20, "C62" is one unit
+	ID          int
+	Name        string
+	Quantity    decimal.Decimal
+	UnitPrice   decimal.Decimal
+	NetAmount   decimal.Decimal
+	UnitCode    string          // UN/ECE Recommendation 20, "C62" is one unit
+	TaxCategory string          // "S" standard, "E" exempt
+	TaxRate     decimal.Decimal // percent
 }
 
-// Invoice is the canonical invoice. Amounts are in Currency, rounded to two
-// decimals, and satisfy: net = sum of lines, tax = round(net * rate), gross = net + tax.
+// TaxGroup is the VAT for all lines with one category and rate.
+type TaxGroup struct {
+	Category  string
+	Rate      decimal.Decimal
+	Taxable   decimal.Decimal
+	Tax       decimal.Decimal
+	Exemption string // reason, for category E
+}
+
+// Kind of document.
+const (
+	KindInvoice    = "invoice"
+	KindCreditNote = "credit_note"
+)
+
+// Invoice is the canonical document, an invoice or a credit note. Amounts are
+// in Currency, rounded to two decimals, and satisfy: net = sum of lines,
+// tax = sum over groups of round(taxable * rate), gross = net + tax,
+// payable = gross - prepaid.
 type Invoice struct {
+	Kind            string
 	Number          string
+	OriginalNumber  string // the invoice a credit note corrects
+	Reason          string
 	IssueDate       time.Time
 	DueDate         time.Time
 	PeriodStart     time.Time
@@ -60,11 +82,60 @@ type Invoice struct {
 	BuyerReference  string
 	Seller          Seller
 	Buyer           Party
-	TaxCategory     string          // "S" standard, "E" exempt
-	TaxRate         decimal.Decimal // percent
-	ExemptionNote   string
 	Lines           []Line
+	TaxGroups       []TaxGroup
 	Net, Tax, Gross decimal.Decimal
+	Prepaid         decimal.Decimal // prepaid credit already applied
+	Payable         decimal.Decimal
+}
+
+// SourceLine is a line as it comes from the billing data.
+type SourceLine struct {
+	Name     string
+	Quantity decimal.Decimal
+	Amount   decimal.Decimal
+	TaxRate  string // percent; empty uses the seller's default
+}
+
+// Document is what a canonical invoice is built from.
+type Document struct {
+	Kind           string
+	Number         string
+	OriginalNumber string
+	Reason         string
+	IssuedAt       time.Time
+	PeriodStart    time.Time
+	PeriodEnd      time.Time
+	Currency       string
+	Lines          []SourceLine
+	Prepaid        decimal.Decimal
+}
+
+// FromInvoice reads an issued invoice as a Document.
+func FromInvoice(inv domain.Invoice) Document {
+	d := Document{Kind: KindInvoice, Number: inv.Number, IssuedAt: inv.CreatedAt, PeriodStart: inv.PeriodStart,
+		PeriodEnd: inv.PeriodEnd, Currency: inv.Currency, Prepaid: inv.CreditApplied}
+	for _, b := range inv.Billings {
+		for _, li := range b.LineItems {
+			name := li.ChargeKey
+			if li.MetricKey != "" && li.MetricKey != li.ChargeKey {
+				name = fmt.Sprintf("%s (%s)", li.ChargeKey, li.MetricKey)
+			}
+			d.Lines = append(d.Lines, SourceLine{Name: name, Quantity: li.Quantity, Amount: li.Amount, TaxRate: li.TaxRate})
+		}
+	}
+	return d
+}
+
+// FromCreditNote reads a credit note as a Document. Its lines are positive
+// amounts: the document type says they are credited.
+func FromCreditNote(cn domain.CreditNote) Document {
+	d := Document{Kind: KindCreditNote, Number: cn.Number, OriginalNumber: cn.InvoiceNumber, Reason: cn.Reason,
+		IssuedAt: cn.CreatedAt, PeriodStart: cn.PeriodStart, PeriodEnd: cn.PeriodEnd, Currency: cn.Currency}
+	for _, li := range cn.Lines {
+		d.Lines = append(d.Lines, SourceLine{Name: li.ChargeKey, Quantity: li.Quantity, Amount: li.Amount, TaxRate: li.TaxRate})
+	}
+	return d
 }
 
 // Problem is one thing that stops an invoice being valid in a format.
@@ -83,21 +154,33 @@ type Problems struct {
 
 func round2(d decimal.Decimal) decimal.Decimal { return d.Round(2) }
 
-// Build assembles the canonical invoice. buyerMeta are the customer's
+// Build assembles the canonical document from an issued invoice. See BuildDocument.
+func Build(inv domain.Invoice, customerName string, buyerMeta map[string]string, seller Seller) (Invoice, Problems) {
+	return BuildDocument(FromInvoice(inv), customerName, buyerMeta, seller)
+}
+
+// BuildDocument assembles the canonical document. buyerMeta are the customer's
 // metadata keys: vat_id, street, city, postal_code, country, email, phone,
 // contact_name, buyer_reference. The returned problems are about missing or
 // wrong data for any format; each Template adds its own.
-func Build(inv domain.Invoice, customerName string, buyerMeta map[string]string, seller Seller) (Invoice, Problems) {
+func BuildDocument(doc Document, customerName string, buyerMeta map[string]string, seller Seller) (Invoice, Problems) {
 	var probs Problems
 	add := func(field, msg string) { probs.Base = append(probs.Base, Problem{field, msg}) }
 	addLegal := func(field, msg string) { probs.Legal = append(probs.Legal, Problem{field, msg}) }
 
+	kind := doc.Kind
+	if kind == "" {
+		kind = KindInvoice
+	}
 	c := Invoice{
-		Number:         inv.Number,
-		IssueDate:      inv.CreatedAt.UTC(),
-		PeriodStart:    inv.PeriodStart.UTC(),
-		PeriodEnd:      inv.PeriodEnd.UTC(),
-		Currency:       strings.ToUpper(inv.Currency),
+		Kind:           kind,
+		Number:         doc.Number,
+		OriginalNumber: doc.OriginalNumber,
+		Reason:         doc.Reason,
+		IssueDate:      doc.IssuedAt.UTC(),
+		PeriodStart:    doc.PeriodStart.UTC(),
+		PeriodEnd:      doc.PeriodEnd.UTC(),
+		Currency:       strings.ToUpper(doc.Currency),
 		BuyerReference: buyerMeta["buyer_reference"],
 		Seller:         seller,
 		Buyer: Party{
@@ -112,52 +195,75 @@ func Build(inv domain.Invoice, customerName string, buyerMeta map[string]string,
 	}
 	c.DueDate = c.IssueDate.AddDate(0, 0, days)
 
-	if inv.Number == "" {
-		add("invoice.number", "the invoice has no number")
+	if doc.Number == "" {
+		add("invoice.number", "the document has no number")
+	}
+	if kind == KindCreditNote && doc.OriginalNumber == "" {
+		add("invoice.original_number", "a credit note must name the invoice it corrects")
 	}
 	if len(c.Currency) != 3 {
 		add("invoice.currency", "currency must be a 3-letter ISO 4217 code")
 	}
 
-	rate, err := decimal.NewFromString(strings.TrimSpace(seller.VATRate))
-	if err != nil || rate.IsNegative() {
-		add("seller.vat_rate", "VAT rate must be a number, 0 or more (set it in Settings, Invoice seller)")
-		rate = decimal.Zero
+	defaultRate, err := decimal.NewFromString(strings.TrimSpace(seller.VATRate))
+	if err != nil || defaultRate.IsNegative() {
+		add("seller.vat_rate", "VAT rate must be a number, 0 or more (set it in Settings, Invoicing)")
+		defaultRate = decimal.Zero
 	}
-	c.TaxRate = rate
-	if rate.IsPositive() {
-		c.TaxCategory = "S"
-	} else {
-		c.TaxCategory = "E"
-		c.ExemptionNote = strings.TrimSpace(seller.VATExemptionNote)
-		if c.ExemptionNote == "" {
+	exemption := strings.TrimSpace(seller.VATExemptionNote)
+
+	groups := map[string]*TaxGroup{}
+	var order []string
+	for i, sl := range doc.Lines {
+		rate := defaultRate
+		if sl.TaxRate != "" {
+			r, err := decimal.NewFromString(sl.TaxRate)
+			if err != nil || r.IsNegative() {
+				add(fmt.Sprintf("lines[%d].tax_rate", i), "the line's VAT rate is not a number")
+			} else {
+				rate = r
+			}
+		}
+		cat := "E"
+		if rate.IsPositive() {
+			cat = "S"
+		}
+		amount := round2(sl.Amount)
+		price := amount
+		if !sl.Quantity.IsZero() {
+			price = amount.Div(sl.Quantity).Round(6)
+		}
+		c.Lines = append(c.Lines, Line{ID: i + 1, Name: sl.Name, Quantity: sl.Quantity, UnitPrice: price, NetAmount: amount,
+			UnitCode: "C62", TaxCategory: cat, TaxRate: rate})
+		c.Net = c.Net.Add(amount)
+
+		key := cat + "/" + rate.String()
+		g := groups[key]
+		if g == nil {
+			g = &TaxGroup{Category: cat, Rate: rate}
+			if cat == "E" {
+				g.Exemption = exemption
+			}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.Taxable = g.Taxable.Add(amount)
+	}
+	for _, k := range order {
+		g := groups[k]
+		g.Tax = round2(g.Taxable.Mul(g.Rate).Div(decimal.NewFromInt(100)))
+		if g.Category == "E" && g.Exemption == "" {
 			add("seller.vat_exemption_reason", "a 0% rate needs an exemption reason (for example the legal basis)")
 		}
-	}
-
-	n := 0
-	for _, b := range inv.Billings {
-		for _, li := range b.LineItems {
-			n++
-			amount := round2(li.Amount)
-			qty := li.Quantity
-			price := amount
-			if !qty.IsZero() {
-				price = amount.Div(qty).Round(6)
-			}
-			name := li.ChargeKey
-			if li.MetricKey != "" && li.MetricKey != li.ChargeKey {
-				name = fmt.Sprintf("%s (%s)", li.ChargeKey, li.MetricKey)
-			}
-			c.Lines = append(c.Lines, Line{ID: n, Name: name, Quantity: qty, UnitPrice: price, NetAmount: amount, UnitCode: "C62"})
-			c.Net = c.Net.Add(amount)
-		}
+		c.TaxGroups = append(c.TaxGroups, *g)
+		c.Tax = c.Tax.Add(g.Tax)
 	}
 	if len(c.Lines) == 0 {
-		add("invoice.lines", "the invoice has no lines")
+		add("invoice.lines", "the document has no lines")
 	}
-	c.Tax = round2(c.Net.Mul(rate).Div(decimal.NewFromInt(100)))
 	c.Gross = c.Net.Add(c.Tax)
+	c.Prepaid = round2(doc.Prepaid)
+	c.Payable = c.Gross.Sub(c.Prepaid)
 
 	require := func(field, v, label string) {
 		if strings.TrimSpace(v) == "" {

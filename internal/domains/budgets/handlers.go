@@ -54,7 +54,7 @@ func (h *Handler) Upsert(c *fiber.Ctx) error {
 		h.log.Error().Err(err).Msg("upsert budget")
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Failed to save budget", "")
 	}
-	h.audit.Log("budget.saved", "budget", budget.ID, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "budget.saved", "budget", budget.ID, map[string]any{
 		"customer_id": b.CustomerID, "metric_key": b.MetricKey, "limit": limit.String(), "hard_cap": b.HardCap,
 	})
 	return apperr.WriteJSON(c, fiber.StatusOK, budget)
@@ -79,7 +79,7 @@ func (h *Handler) Delete(c *fiber.Ctx) error {
 	if err != nil {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Failed to delete budget", "")
 	}
-	h.audit.Log("budget.deleted", "budget", c.Params("id"), nil)
+	h.audit.LogCtx(c.UserContext(), "budget.deleted", "budget", c.Params("id"), nil)
 	return c.SendStatus(fiber.StatusNoContent)
 }
 

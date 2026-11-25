@@ -100,7 +100,7 @@ func (r *postgresPricePlanRepository) ListVersions(ctx context.Context, planID s
 func (r *postgresPricePlanRepository) Exists(ctx context.Context, planID, version string) (bool, error) {
 	var exists bool
 	err := r.db.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM price_plans WHERE id=$1 AND version=$2)`, planID, version,
+		`SELECT EXISTS(SELECT 1 FROM price_plans WHERE id=$1 AND version=$2 AND ($3 = '' OR project_id = $3))`, planID, version, middleware.ProjectIDFromContext(ctx),
 	).Scan(&exists)
 	return exists, err
 }
@@ -108,15 +108,15 @@ func (r *postgresPricePlanRepository) Exists(ctx context.Context, planID, versio
 func (r *postgresPricePlanRepository) CountActiveSubscriptions(ctx context.Context, planID, version string) (int, error) {
 	var count int
 	err := r.db.QueryRow(ctx,
-		`SELECT COUNT(*) FROM subscriptions WHERE plan_id=$1 AND plan_version=$2 AND status='active'`,
-		planID, version,
+		`SELECT COUNT(*) FROM subscriptions WHERE plan_id=$1 AND plan_version=$2 AND status='active' AND ($3 = '' OR project_id = $3)`,
+		planID, version, middleware.ProjectIDFromContext(ctx),
 	).Scan(&count)
 	return count, err
 }
 
 func (r *postgresPricePlanRepository) Deprecate(ctx context.Context, planID, version string, at time.Time) (domain.PricePlan, error) {
 	_, err := r.db.Exec(ctx,
-		`UPDATE price_plans SET deprecated_at=$1 WHERE id=$2 AND version=$3`, at, planID, version)
+		`UPDATE price_plans SET deprecated_at=$1 WHERE id=$2 AND version=$3 AND ($4 = '' OR project_id = $4)`, at, planID, version, middleware.ProjectIDFromContext(ctx))
 	if err != nil {
 		return domain.PricePlan{}, err
 	}
@@ -126,7 +126,7 @@ func (r *postgresPricePlanRepository) Deprecate(ctx context.Context, planID, ver
 	var changelog *string
 	err = r.db.QueryRow(ctx,
 		`SELECT id, version, name, currency, definition, effective_from, changelog, deprecated_at, created_at
-		 FROM price_plans WHERE id=$1 AND version=$2`, planID, version,
+		 FROM price_plans WHERE id=$1 AND version=$2 AND ($3 = '' OR project_id = $3)`, planID, version, middleware.ProjectIDFromContext(ctx),
 	).Scan(&plan.ID, &plan.Version, &plan.Name, &plan.Currency, &def,
 		&plan.EffectiveFrom, &changelog, &plan.DeprecatedAt, &plan.CreatedAt)
 	if err != nil {
@@ -145,9 +145,9 @@ func (r *postgresPricePlanRepository) ListEntitlements(ctx context.Context, plan
 		`SELECT id, plan_id, plan_version, feature_key, display_name, type, value,
 		        COALESCE(metric_key,''), created_at
 		 FROM entitlement_definitions
-		 WHERE plan_id=$1 AND plan_version=$2
+		 WHERE plan_id=$1 AND plan_version=$2 AND ($3 = '' OR project_id = $3)
 		 ORDER BY created_at ASC`,
-		planID, version,
+		planID, version, middleware.ProjectIDFromContext(ctx),
 	)
 	if err != nil {
 		return nil, err

@@ -39,6 +39,8 @@ type InvoiceService interface {
 
 // ChargeResult holds the outcome of a successful payment charge.
 type ChargeResult struct {
+	// CreditApplied is prepaid credit used toward this invoice; Amount is what was left for the card.
+	CreditApplied         decimal.Decimal
 	Provider              string
 	ProviderTransactionID string
 	Amount                decimal.Decimal

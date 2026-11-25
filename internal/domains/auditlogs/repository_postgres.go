@@ -90,10 +90,12 @@ func (r *postgresAuditLogRepository) List(ctx context.Context, f AuditLogFilter)
 	items := make([]domain.AuditLog, 0, f.Limit)
 	for rows.Next() {
 		var a domain.AuditLog
-		if err := rows.Scan(
-			&a.Seq, &a.ID, &a.EventType, &a.EntityType, &a.EntityID,
-			&a.Actor, &a.Metadata, &a.CreatedAt, &a.PrevHash, &a.Hash,
-		); err != nil {
+		dest := []any{&a.Seq, &a.ID, &a.EventType, &a.EntityType, &a.EntityID,
+			&a.Actor, &a.Metadata, &a.CreatedAt, &a.PrevHash, &a.Hash}
+		if len(rows.FieldDescriptions()) > len(dest) { // verification also reads the owning project
+			dest = append(dest, &a.ProjectID)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			continue
 		}
 		items = append(items, a)
@@ -172,7 +174,7 @@ func (r *postgresAuditLogRepository) Trail(ctx context.Context, entityType, enti
 
 // ListForVerify returns every entry in this project, oldest first (by seq).
 func (r *postgresAuditLogRepository) ListForVerify(ctx context.Context) ([]domain.AuditLog, error) {
-	query := `SELECT seq, id, event_type, entity_type, entity_id, actor, metadata, created_at, prev_hash, hash
+	query := `SELECT seq, id, event_type, entity_type, entity_id, actor, metadata, created_at, prev_hash, hash, project_id
 		FROM audit_logs`
 	args := []any{}
 	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
@@ -195,10 +197,12 @@ func (r *postgresAuditLogRepository) queryAuditLogs(ctx context.Context, query s
 	var items []domain.AuditLog
 	for rows.Next() {
 		var a domain.AuditLog
-		if err := rows.Scan(
-			&a.Seq, &a.ID, &a.EventType, &a.EntityType, &a.EntityID,
-			&a.Actor, &a.Metadata, &a.CreatedAt, &a.PrevHash, &a.Hash,
-		); err != nil {
+		dest := []any{&a.Seq, &a.ID, &a.EventType, &a.EntityType, &a.EntityID,
+			&a.Actor, &a.Metadata, &a.CreatedAt, &a.PrevHash, &a.Hash}
+		if len(rows.FieldDescriptions()) > len(dest) { // verification also reads the owning project
+			dest = append(dest, &a.ProjectID)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			continue
 		}
 		items = append(items, a)

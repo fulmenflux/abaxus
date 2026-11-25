@@ -45,7 +45,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Failed to create project", "")
 	}
-	h.audit.Log("project.created", "project", p.ID, map[string]any{"name": p.Name})
+	h.audit.LogProject(p.ID, "project.created", "project", p.ID, map[string]any{"name": p.Name})
 	return apperr.WriteJSON(c, fiber.StatusCreated, p)
 }
 
@@ -94,7 +94,7 @@ func (h *Handler) Patch(c *fiber.Ctx) error {
 	if updated == nil {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Project not found", "")
 	}
-	h.audit.Log("project.updated", "project", updated.ID, map[string]any{"name": updated.Name})
+	h.audit.LogProject(updated.ID, "project.updated", "project", updated.ID, map[string]any{"name": updated.Name})
 	return apperr.WriteJSON(c, fiber.StatusOK, updated)
 }
 
@@ -107,6 +107,6 @@ func (h *Handler) Archive(c *fiber.Ctx) error {
 	if !found {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Project not found or already archived", "")
 	}
-	h.audit.Log("project.archived", "project", c.Params("id"), nil)
+	h.audit.LogProject(c.Params("id"), "project.archived", "project", c.Params("id"), nil)
 	return c.SendStatus(fiber.StatusNoContent)
 }

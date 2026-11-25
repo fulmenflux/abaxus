@@ -49,7 +49,9 @@ func TestBuildAmountsAddUp(t *testing.T) {
 	assert.Equal(t, "80", c.Net.String(), "net is the sum of the rounded lines")
 	assert.Equal(t, "16.8", c.Tax.String())
 	assert.Equal(t, "96.8", c.Gross.String())
-	assert.Equal(t, "S", c.TaxCategory)
+	require.Len(t, c.TaxGroups, 1)
+	assert.Equal(t, "S", c.TaxGroups[0].Category)
+	assert.Equal(t, "96.8", c.Payable.String())
 	assert.Equal(t, 14, int(c.DueDate.Sub(c.IssueDate).Hours()/24))
 }
 
@@ -59,7 +61,7 @@ func TestZeroRateNeedsAReason(t *testing.T) {
 	c, probs := Build(inv, "Acme GmbH", buyer, seller)
 	require.Len(t, probs.Base, 1)
 	assert.Equal(t, "seller.vat_exemption_reason", probs.Base[0].Field)
-	assert.Equal(t, "E", c.TaxCategory)
+	assert.Equal(t, "E", c.TaxGroups[0].Category)
 
 	seller.VATExemptionNote = "Reverse charge, Article 196 Directive 2006/112/EC"
 	_, probs = Build(inv, "Acme GmbH", buyer, seller)
@@ -168,4 +170,98 @@ func TestListShowsAvailableAndPlanned(t *testing.T) {
 	assert.Equal(t, "available", status["xrechnung-ubl"])
 	assert.Equal(t, "available", status["html"])
 	assert.Equal(t, "planned", status["facturx"])
+}
+
+func TestPerLineVATGroupsAndRounds(t *testing.T) {
+	inv, buyer, seller := sample()
+	inv.Billings[0].LineItems[0].TaxRate = "9"  // 30.00 at 9%
+	inv.Billings[0].LineItems[1].TaxRate = "21" // 50.00 at 21%
+	c, probs := Build(inv, "Acme GmbH", buyer, seller)
+	assert.Empty(t, probs.Base)
+	require.Len(t, c.TaxGroups, 2)
+	assert.Equal(t, "2.7", c.TaxGroups[0].Tax.String())
+	assert.Equal(t, "10.5", c.TaxGroups[1].Tax.String())
+	assert.Equal(t, "13.2", c.Tax.String())
+	assert.Equal(t, "93.2", c.Gross.String())
+
+	tpl, _ := Get("ubl-peppol-bis3")
+	out, err := tpl.Render(c)
+	require.NoError(t, err)
+	s := string(out)
+	assert.Equal(t, 2, strings.Count(s, "<cac:TaxSubtotal>"))
+	assert.Contains(t, s, "<cbc:Percent>9</cbc:Percent>")
+	assert.Contains(t, s, "<cbc:Percent>21</cbc:Percent>")
+}
+
+func TestPrepaidCreditReducesWhatIsPayable(t *testing.T) {
+	inv, buyer, seller := sample()
+	inv.CreditApplied = dec("40")
+	c, _ := Build(inv, "Acme GmbH", buyer, seller)
+	assert.Equal(t, "96.8", c.Gross.String())
+	assert.Equal(t, "56.8", c.Payable.String())
+	for _, id := range []string{"ubl-peppol-bis3", "cii-en16931"} {
+		tpl, _ := Get(id)
+		out, err := tpl.Render(c)
+		require.NoError(t, err)
+		assert.Contains(t, string(out), "40.00", id)
+		assert.Contains(t, string(out), "56.80", id)
+	}
+}
+
+func TestCreditNoteRendersInBothXMLFormats(t *testing.T) {
+	_, buyer, seller := sample()
+	doc := Document{Kind: KindCreditNote, Number: "CN-000001", OriginalNumber: "INV-000042", Reason: "Billed twice",
+		IssuedAt: time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC), PeriodStart: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC),
+		PeriodEnd: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), Currency: "EUR",
+		Lines: []SourceLine{{Name: "Correction", Quantity: dec("1"), Amount: dec("30")}}}
+	c, probs := BuildDocument(doc, "Acme GmbH", buyer, seller)
+	require.Empty(t, probs.Base)
+
+	ubl, _ := Get("ubl-peppol-bis3")
+	out, err := ubl.Render(c)
+	require.NoError(t, err)
+	s := string(out)
+	var root struct{ XMLName xml.Name }
+	require.NoError(t, xml.Unmarshal(out, &root))
+	assert.Equal(t, "CreditNote", root.XMLName.Local)
+	assert.Contains(t, s, "<cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode>")
+	assert.Contains(t, s, "<cac:InvoiceDocumentReference><cbc:ID>INV-000042</cbc:ID>")
+	assert.Contains(t, s, "<cac:CreditNoteLine>")
+	assert.Contains(t, s, "<cbc:CreditedQuantity")
+	assert.NotContains(t, s, "InvoicedQuantity")
+	assert.NotContains(t, s, "DueDate")
+
+	cii, _ := Get("cii-en16931")
+	out, err = cii.Render(c)
+	require.NoError(t, err)
+	require.NoError(t, xml.Unmarshal(out, &root))
+	assert.Equal(t, "CrossIndustryInvoice", root.XMLName.Local)
+	assert.Contains(t, string(out), "<ram:TypeCode>381</ram:TypeCode>")
+	assert.Contains(t, string(out), "<ram:IssuerAssignedID>INV-000042</ram:IssuerAssignedID>")
+
+	_, probs = BuildDocument(Document{Kind: KindCreditNote, Number: "CN-2", Currency: "EUR",
+		Lines: []SourceLine{{Name: "x", Quantity: dec("1"), Amount: dec("1")}}}, "A", buyer, seller)
+	assert.Contains(t, fields(probs.Base), "invoice.original_number", "a credit note must name its invoice")
+}
+
+func TestCIIIsWellFormedAndOrdered(t *testing.T) {
+	inv, buyer, seller := sample()
+	c, probs := Build(inv, "Acme <GmbH> & Co", buyer, seller)
+	tpl, _ := Get("cii-en16931")
+	require.Empty(t, tpl.Validate(c, probs))
+	out, err := tpl.Render(c)
+	require.NoError(t, err)
+	var root struct{ XMLName xml.Name }
+	require.NoError(t, xml.Unmarshal(out, &root))
+	s := string(out)
+	assert.Contains(t, s, "Acme &lt;GmbH&gt; &amp; Co")
+	assert.Contains(t, s, `<ram:SpecifiedTaxRegistration><ram:ID schemeID="VA">NL001234567B01</ram:ID>`)
+	last := -1
+	for _, el := range []string{"<rsm:ExchangedDocument>", "<ram:IncludedSupplyChainTradeLineItem>", "<ram:ApplicableHeaderTradeAgreement>",
+		"<ram:ApplicableHeaderTradeDelivery/>", "<ram:ApplicableHeaderTradeSettlement>", "<ram:SpecifiedTradeSettlementHeaderMonetarySummation>"} {
+		i := strings.Index(s, el)
+		require.GreaterOrEqual(t, i, 0, el)
+		assert.Greater(t, i, last, "%s out of order", el)
+		last = i
+	}
 }

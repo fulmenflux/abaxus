@@ -90,7 +90,7 @@ func (s *subscriptionService) Create(ctx context.Context, input domain.Subscript
 		return domain.Subscription{}, err
 	}
 
-	s.audit.Log("subscription.created", "subscription", sub.ID, map[string]any{
+	s.audit.LogCtx(ctx, "subscription.created", "subscription", sub.ID, map[string]any{
 		"customer_id":  sub.CustomerID,
 		"plan_id":      sub.PlanID,
 		"plan_version": sub.PlanVersion,
@@ -187,7 +187,7 @@ func (s *subscriptionService) Update(ctx context.Context, id string, patch domai
 		return domain.Subscription{}, err
 	}
 
-	s.audit.Log("subscription.updated", "subscription", id, map[string]any{
+	s.audit.LogCtx(ctx, "subscription.updated", "subscription", id, map[string]any{
 		"customer_id": updated.CustomerID,
 		"plan_id":     updated.PlanID,
 		"status":      updated.Status,
@@ -290,7 +290,7 @@ func (s *subscriptionService) CreateAmendment(ctx context.Context, subID string,
 		return domain.SubscriptionAmendment{}, err
 	}
 
-	s.audit.Log("subscription.amendment_scheduled", "subscription", subID, map[string]any{
+	s.audit.LogCtx(ctx, "subscription.amendment_scheduled", "subscription", subID, map[string]any{
 		"amendment_id": amd.ID,
 		"type":         amd.Type,
 		"effective_at": amd.EffectiveAt,
@@ -320,7 +320,7 @@ func (s *subscriptionService) CancelAmendment(ctx context.Context, subID, amdID 
 	if err := s.repo.CancelAmendment(ctx, amdID); err != nil {
 		return err
 	}
-	s.audit.Log("subscription.amendment_cancelled", "subscription", subID, map[string]any{
+	s.audit.LogCtx(ctx, "subscription.amendment_cancelled", "subscription", subID, map[string]any{
 		"amendment_id": amdID,
 	})
 	return nil

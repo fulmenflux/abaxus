@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/abaxus/abaxus-api/internal/projectctx"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
@@ -11,6 +12,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 )
 
 type postgresInvoiceRepository struct {
@@ -22,7 +24,7 @@ func NewPostgresRepository(db *pgxpool.Pool) InvoiceRepository {
 	return &postgresInvoiceRepository{db: db}
 }
 
-const invoiceSelectCols = `id, COALESCE(number,''), customer_id, period_start, period_end, currency, total_amount, status, source, billings, created_at`
+const invoiceSelectCols = `id, COALESCE(number,''), credit_applied, customer_id, period_start, period_end, currency, total_amount, status, source, billings, created_at`
 
 func (r *postgresInvoiceRepository) GetByID(ctx context.Context, id string) (domain.Invoice, error) {
 	q, args := `SELECT `+invoiceSelectCols+` FROM invoices WHERE id = $1`, []any{id}
@@ -140,7 +142,7 @@ func (r *postgresInvoiceRepository) GetCustomerID(ctx context.Context, invoiceID
 
 func (r *postgresInvoiceRepository) GetCustomerName(ctx context.Context, customerID string) string {
 	var name string
-	_ = r.db.QueryRow(ctx, `SELECT name FROM customers WHERE id = $1`, customerID).Scan(&name)
+	_ = r.db.QueryRow(ctx, `SELECT name FROM customers WHERE id = $1 AND ($2 = '' OR project_id = $2)`, customerID, projectctx.From(ctx)).Scan(&name)
 	return name
 }
 
@@ -183,8 +185,8 @@ func (r *postgresInvoiceRepository) ListEvents(ctx context.Context, invoiceID st
 func (r *postgresInvoiceRepository) GetLastInvoicePeriodEnd(ctx context.Context, customerID string) (time.Time, bool, error) {
 	var t time.Time
 	err := r.db.QueryRow(ctx,
-		`SELECT period_end FROM invoices WHERE customer_id = $1 ORDER BY period_end DESC LIMIT 1`,
-		customerID).Scan(&t)
+		`SELECT period_end FROM invoices WHERE customer_id = $1 AND ($2 = '' OR project_id = $2) ORDER BY period_end DESC LIMIT 1`,
+		customerID, projectctx.From(ctx)).Scan(&t)
 	if err == pgx.ErrNoRows {
 		return time.Time{}, false, nil
 	}
@@ -193,12 +195,12 @@ func (r *postgresInvoiceRepository) GetLastInvoicePeriodEnd(ctx context.Context,
 
 func (r *postgresInvoiceRepository) GetSubscriptionStartDate(ctx context.Context, subID string) (time.Time, error) {
 	var t time.Time
-	err := r.db.QueryRow(ctx, `SELECT start_date FROM subscriptions WHERE id = $1`, subID).Scan(&t)
+	err := r.db.QueryRow(ctx, `SELECT start_date FROM subscriptions WHERE id = $1 AND ($2 = '' OR project_id = $2)`, subID, projectctx.From(ctx)).Scan(&t)
 	return t, err
 }
 
 func (r *postgresInvoiceRepository) ListActiveCustomerIDs(ctx context.Context) ([]string, error) {
-	rows, err := r.db.Query(ctx, `SELECT id FROM customers WHERE status = 'active'`)
+	rows, err := r.db.Query(ctx, `SELECT id FROM customers WHERE status = 'active' AND ($1 = '' OR project_id = $1)`, projectctx.From(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -216,14 +218,14 @@ func (r *postgresInvoiceRepository) ListActiveCustomerIDs(ctx context.Context) (
 func (r *postgresInvoiceRepository) HasOutstandingIssuedInvoice(ctx context.Context, customerID string) (bool, error) {
 	var exists bool
 	err := r.db.QueryRow(ctx,
-		`SELECT EXISTS(SELECT 1 FROM invoices WHERE customer_id = $1 AND status = 'issued')`,
-		customerID).Scan(&exists)
+		`SELECT EXISTS(SELECT 1 FROM invoices WHERE customer_id = $1 AND status = 'issued' AND ($2 = '' OR project_id = $2))`,
+		customerID, projectctx.From(ctx)).Scan(&exists)
 	return exists, err
 }
 
 func (r *postgresInvoiceRepository) ListActiveSubscriptionIDsForCustomer(ctx context.Context, customerID string) ([]string, error) {
 	rows, err := r.db.Query(ctx,
-		`SELECT id FROM subscriptions WHERE customer_id = $1 AND status = 'active'`, customerID)
+		`SELECT id FROM subscriptions WHERE customer_id = $1 AND status = 'active' AND ($2 = '' OR project_id = $2)`, customerID, projectctx.From(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +250,7 @@ func scanInvoice(row rowScanner) (domain.Invoice, error) {
 	var inv domain.Invoice
 	var billingsJSON json.RawMessage
 	err := row.Scan(
-		&inv.ID, &inv.Number, &inv.CustomerID,
+		&inv.ID, &inv.Number, &inv.CreditApplied, &inv.CustomerID,
 		&inv.PeriodStart, &inv.PeriodEnd,
 		&inv.Currency, &inv.TotalAmount,
 		&inv.Status, &inv.Source,
@@ -266,7 +268,7 @@ func scanInvoice(row rowScanner) (domain.Invoice, error) {
 
 func (r *postgresInvoiceRepository) ListActiveSubscriptionsForAutoInvoicing(ctx context.Context) ([]ActiveSubscriptionRow, error) {
 	rows, err := r.db.Query(ctx,
-		`SELECT id, customer_id, start_date, end_date FROM subscriptions WHERE status = 'active'`)
+		`SELECT id, customer_id, start_date, end_date, project_id FROM subscriptions WHERE status = 'active'`)
 	if err != nil {
 		return nil, err
 	}
@@ -274,13 +276,14 @@ func (r *postgresInvoiceRepository) ListActiveSubscriptionsForAutoInvoicing(ctx 
 	var subs []ActiveSubscriptionRow
 	for rows.Next() {
 		var s ActiveSubscriptionRow
-		if err := rows.Scan(&s.ID, &s.CustomerID, &s.StartDate, &s.EndDate); err != nil {
+		if err := rows.Scan(&s.ID, &s.CustomerID, &s.StartDate, &s.EndDate, &s.ProjectID); err != nil {
 			continue
 		}
 		subs = append(subs, s)
 	}
 	return subs, rows.Err()
 }
+
 // insertNumbered inserts the invoice and gives it the next number of the
 // project's series in one transaction. The counter row is locked until commit,
 // so numbers are handed out one at a time with no gaps: a failed or duplicate
@@ -325,3 +328,15 @@ func (r *postgresInvoiceRepository) insertNumbered(ctx context.Context, invID, p
 
 // FormatInvoiceNumber is the printed form of the nth number in the series.
 func FormatInvoiceNumber(n int64) string { return fmt.Sprintf("INV-%06d", n) }
+
+func (r *postgresInvoiceRepository) CreditState(ctx context.Context, invoiceID string) (decimal.Decimal, int, error) {
+	var applied decimal.Decimal
+	var attempt int
+	err := r.db.QueryRow(ctx, `SELECT credit_applied, credit_attempt FROM invoices WHERE id = $1`, invoiceID).Scan(&applied, &attempt)
+	return applied, attempt, err
+}
+
+func (r *postgresInvoiceRepository) SetCredit(ctx context.Context, invoiceID string, applied decimal.Decimal, attempt int) error {
+	_, err := r.db.Exec(ctx, `UPDATE invoices SET credit_applied = $2, credit_attempt = $3 WHERE id = $1`, invoiceID, applied, attempt)
+	return err
+}

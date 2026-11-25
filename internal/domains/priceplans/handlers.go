@@ -48,7 +48,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	}
 
 	plan.CreatedAt = time.Now().UTC()
-	h.audit.Log("price_plan.version_published", "price_plan", plan.ID, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "price_plan.version_published", "price_plan", plan.ID, map[string]any{
 		"version":  plan.Version,
 		"currency": plan.Currency,
 	})
@@ -111,7 +111,7 @@ func (h *Handler) Deprecate(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
 	}
 
-	h.audit.Log("price_plan.version_deprecated", "price_plan", planID, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "price_plan.version_deprecated", "price_plan", planID, map[string]any{
 		"version": input.Version,
 	})
 	return apperr.WriteJSON(c, fiber.StatusOK, plan)

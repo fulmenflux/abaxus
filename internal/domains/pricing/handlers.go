@@ -4,6 +4,7 @@ package pricing
 import (
 	"encoding/json"
 	"errors"
+	"github.com/abaxus/abaxus-api/internal/projectctx"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/apperr"
@@ -78,10 +79,10 @@ func (h *Handler) Preview(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "plan_id is required", "plan_id")
 	}
 
-	query := `SELECT definition, currency FROM price_plans WHERE id = $1`
-	args := []any{req.PlanID}
+	query := `SELECT definition, currency FROM price_plans WHERE id = $1 AND ($2 = '' OR project_id = $2)`
+	args := []any{req.PlanID, projectctx.From(c.UserContext())}
 	if req.PlanVersion != "" {
-		query += ` AND version = $2`
+		query += ` AND version = $3`
 		args = append(args, req.PlanVersion)
 	} else {
 		query += ` ORDER BY created_at DESC LIMIT 1`
@@ -125,4 +126,20 @@ func (h *Handler) Preview(c *fiber.Ctx) error {
 		"total_amount": totalAmount,
 		"line_items":   lineItems,
 	})
+}
+
+// SpendForecast handles GET /v1/forecast/spend?subscription_id= .
+func (h *Handler) SpendForecast(c *fiber.Ctx) error {
+	id := c.Query("subscription_id")
+	if id == "" {
+		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR", "subscription_id is required", "subscription_id")
+	}
+	f, err := ForecastSpend(c.UserContext(), h.db, id, time.Now().UTC())
+	if errors.Is(err, ErrSubscriptionNotFound) {
+		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "Subscription not found", "subscription_id")
+	}
+	if err != nil {
+		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error(), "")
+	}
+	return apperr.WriteJSON(c, fiber.StatusOK, f)
 }

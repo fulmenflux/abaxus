@@ -53,6 +53,7 @@ func (s *ingestStack) json(t *testing.T, method, path string, in any) (int, map[
 func TestWalletsNeverGoNegative(t *testing.T) {
 	st := startIngestStacks(t)["direct"]
 	cust := st.nextID("wallet")
+	st.json(t, "POST", "/v1/customers", map[string]any{"id": cust, "name": "Wallet GmbH"}) // a wallet needs a customer
 	path := "/v1/wallets/" + cust
 
 	code, _ := st.json(t, "POST", path+"/grant", map[string]any{"amount": "100", "currency": "EUR", "reference": "topup-1"})
@@ -101,6 +102,7 @@ func TestBudgetsAlertsForecastAndDecisions(t *testing.T) {
 	st := startIngestStacks(t)["direct"]
 	const metric = "it.requests" // the metric type used by ev()
 	cust := st.nextID("cust")
+	st.json(t, "POST", "/v1/customers", map[string]any{"id": cust, "name": "Budget GmbH"}) // the empty-wallet case needs a customer
 
 	code, _ := st.json(t, "POST", "/v1/metrics", map[string]any{"key": metric, "display_name": "Requests", "aggregation_type": "sum"})
 	require.Equal(t, http.StatusCreated, code)
@@ -173,11 +175,13 @@ func TestBudgetsAlertsForecastAndDecisions(t *testing.T) {
 		assert.NotNil(t, f["projected_percent"], "a budget exists, so the projection is compared with it")
 	})
 
-	t.Run("forecast refuses metrics it cannot project", func(t *testing.T) {
+	t.Run("a max metric holds its value instead of growing it", func(t *testing.T) {
 		code, _ := st.json(t, "POST", "/v1/metrics", map[string]any{"key": "peak_conns", "display_name": "Peak", "aggregation_type": "max"})
 		require.Equal(t, http.StatusCreated, code)
-		code, _ = st.json(t, "GET", "/v1/budgets/forecast?customer_id="+cust+"&metric_key=peak_conns", nil)
-		assert.Equal(t, http.StatusUnprocessableEntity, code)
+		code, f := st.json(t, "GET", "/v1/budgets/forecast?customer_id="+cust+"&metric_key=peak_conns", nil)
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, "hold", f["method"])
+		assert.Equal(t, f["usage_to_date"], f["projected"])
 	})
 
 	decide := func(qty string) map[string]any {

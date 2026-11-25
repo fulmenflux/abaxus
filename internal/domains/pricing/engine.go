@@ -13,6 +13,7 @@ import (
 func calculateCharge(charge domain.Charge, usage decimal.Decimal) (domain.LineItem, error) {
 	li := domain.LineItem{
 		ChargeKey: charge.Key,
+		TaxRate:   charge.TaxRate,
 		MetricKey: charge.MetricKey,
 		Model:     charge.Model,
 		Quantity:  usage,

@@ -255,7 +255,13 @@ func (s *Service) Forecast(ctx context.Context, customerID, metricKey string) (F
 	if err != nil {
 		return f, err
 	}
-	if agg != "sum" && agg != "count" {
+	switch agg {
+	case "sum", "count":
+		f.Method = "linear"
+	case "max", "min", "last", "unique_count", "percentile":
+		// These do not simply grow with time: the value so far is held.
+		f.Method = "hold"
+	default:
 		return f, ErrNotForecastable
 	}
 	f.UsageToDate = usage
@@ -269,6 +275,9 @@ func (s *Service) Forecast(ctx context.Context, customerID, metricKey string) (F
 		frac = 0.01 // avoid dividing by a few minutes at the start of the month
 	}
 	f.Projected = usage.Div(decimal.NewFromFloat(frac)).Round(6)
+	if f.Method == "hold" {
+		f.Projected = usage
+	}
 
 	if b, err := s.For(ctx, customerID, metricKey); err == nil && b != nil {
 		pct, _ := f.Projected.Div(b.Limit).Mul(decimal.NewFromInt(100)).Float64()

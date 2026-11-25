@@ -41,7 +41,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR",
 			"Failed to create metric", "")
 	}
-	h.audit.Log("metric.created", "metric", m.Key, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "metric.created", "metric", m.Key, map[string]any{
 		"aggregation_type": m.AggregationType,
 	})
 	return apperr.WriteJSON(c, fiber.StatusCreated, m)
@@ -96,7 +96,7 @@ func (h *Handler) Update(c *fiber.Ctx) error {
 			return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", "Update failed", "")
 		}
 	}
-	h.audit.Log("metric.updated", "metric", key, nil)
+	h.audit.LogCtx(c.UserContext(), "metric.updated", "metric", key, nil)
 	return apperr.WriteJSON(c, fiber.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -111,6 +111,6 @@ func (h *Handler) Delete(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND",
 			"Metric not found or already inactive", "key")
 	}
-	h.audit.Log("metric.deactivated", "metric", key, nil)
+	h.audit.LogCtx(c.UserContext(), "metric.deactivated", "metric", key, nil)
 	return apperr.WriteJSON(c, fiber.StatusOK, map[string]string{"status": "deactivated"})
 }

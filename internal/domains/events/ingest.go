@@ -8,6 +8,7 @@ import (
 
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/eventstore"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -32,14 +33,7 @@ func (s *eventService) IngestBatch(ctx context.Context, inputs []domain.EventInp
 	for i, r := range rs {
 		switch {
 		case r.err != nil:
-			status := fiber.StatusInternalServerError
-			switch r.err.Code {
-			case "VALIDATION_ERROR":
-				status = fiber.StatusBadRequest
-			case "IDEMPOTENCY_CONFLICT":
-				status = fiber.StatusConflict
-			}
-			out[i] = domain.BatchItemResult{Index: i, Status: status, Error: r.err}
+			out[i] = domain.BatchItemResult{Index: i, Status: errorStatus(r.err.Code), Error: r.err}
 		default:
 			out[i] = domain.BatchItemResult{
 				Index:       i,
@@ -87,6 +81,14 @@ func (s *eventService) ingestMany(ctx context.Context, inputs []domain.EventInpu
 		}
 		if out[i].status != "" { // handled by policy (quarantined)
 			continue
+		}
+		if s.caps != nil {
+			if ok, st, err := s.caps.admit(ctx, evt); err == nil && !ok && !s.alreadyStored(ctx, evt) {
+				out[i] = result{err: &domain.APIError{Code: CapCode, Field: "subject",
+					Message: fmt.Sprintf("customer %s is at its hard cap of %s for %s this month", evt.Subject, st.Limit.String(), evt.Type)}}
+				s.count(evt.Type, "capped")
+				continue
+			}
 		}
 		evts = append(evts, *evt)
 		idx = append(idx, i)
@@ -181,4 +183,30 @@ func isLatePeriod(eventTime, now time.Time) bool {
 	eventPeriodStart := time.Date(eventTime.Year(), eventTime.Month(), 1, 0, 0, 0, 0, time.UTC)
 	currentPeriodStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 	return eventPeriodStart.Before(currentPeriodStart)
+}
+
+// errorStatus is the HTTP status for an ingest error code.
+func errorStatus(code string) int {
+	switch code {
+	case "VALIDATION_ERROR":
+		return fiber.StatusBadRequest
+	case "IDEMPOTENCY_CONFLICT":
+		return fiber.StatusConflict
+	case CapCode:
+		return fiber.StatusTooManyRequests
+	}
+	return fiber.StatusInternalServerError
+}
+
+// alreadyStored reports whether the event's identity is already known. A cap
+// must refuse new usage, not a producer's retry of an event that was accepted
+// before the cap was reached: that retry is answered "duplicate" as always.
+func (s *eventService) alreadyStored(ctx context.Context, evt *domain.Event) bool {
+	ref := eventstore.KeyRef{ProjectID: evt.ProjectID, Source: evt.Source, ID: evt.ID}
+	known, err := s.repo.LookupKeys(ctx, []eventstore.KeyRef{ref})
+	if err != nil {
+		return false
+	}
+	_, ok := known[ref]
+	return ok
 }

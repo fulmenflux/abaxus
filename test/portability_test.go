@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"net/http"
 	"strings"
@@ -180,6 +181,77 @@ func TestProjectMovesBetweenInstances(t *testing.T) {
 	t.Run("importing into a project that does not exist is refused", func(t *testing.T) {
 		_, err := portability.Import(ctx, dst.db, "proj_missing", parsed, false)
 		assert.ErrorIs(t, err, portability.ErrTargetMissing)
+	})
+
+	t.Run("import over HTTP", func(t *testing.T) {
+		newProject := func() string {
+			_, p := dst.json(t, "POST", "/v1/projects", map[string]any{"name": dst.nextID("http-import")})
+			return p["id"].(string)
+		}
+		post := func(project, q string, body []byte) (int, map[string]any) {
+			code, out := dst.call(t, "POST", "/v1/import"+q, project, "application/x-ndjson", body)
+			return code, jsonMap(out)
+		}
+
+		// A bundle of events only, so it clashes with nothing in this instance.
+		var buf bytes.Buffer
+		w, err := portability.NewWriter(&buf, "elsewhere", time.Now())
+		require.NoError(t, err)
+		for i, v := range []string{"5", "7"} {
+			rec := fmt.Sprintf(`{"seq":"S%d","id":"http-%d","source":"default","specversion":"1.0","type":"it.requests","subject":"http_cust","value":%s,"event_time":"%s","received_at":"%s"}`,
+				i, i, v, time.Now().UTC().Format(time.RFC3339), time.Now().UTC().Format(time.RFC3339))
+			require.NoError(t, w.Add(portability.KindEvent, json.RawMessage(rec)))
+		}
+		require.NoError(t, w.Close())
+		small := buf.Bytes()
+
+		p3 := newProject()
+		code, rep := post(p3, "?dry_run=true", small)
+		require.Equal(t, http.StatusOK, code, "%v", rep)
+		assert.Equal(t, false, rep["committed"])
+		assert.Equal(t, 0, dst.count(t, `SELECT count(*) FROM events WHERE project_id=$1`, p3))
+
+		code, rep = post(p3, "", small)
+		require.Equal(t, http.StatusOK, code, "%v", rep)
+		assert.Equal(t, true, rep["committed"])
+		assert.Equal(t, 2, dst.count(t, `SELECT count(*) FROM events WHERE project_id=$1`, p3))
+		assert.Equal(t, 1, dst.count(t, `SELECT count(*) FROM usage_aggregates WHERE project_id=$1 AND agg_value=12`, p3))
+
+		code, _ = post(p3, "", small)
+		require.Equal(t, http.StatusOK, code)
+		assert.Equal(t, 2, dst.count(t, `SELECT count(*) FROM events WHERE project_id=$1`, p3), "importing twice adds nothing")
+		assert.Equal(t, 1, dst.count(t, `SELECT count(*) FROM usage_aggregates WHERE project_id=$1 AND agg_value=12`, p3))
+
+		// The full bundle again into the project that already has it: nothing new.
+		code, rep = post(target, "", bundle)
+		require.Equal(t, http.StatusOK, code, "%v", rep)
+		assert.Equal(t, 5, dst.count(t, `SELECT count(*) FROM events WHERE project_id=$1`, target), "the 4 imported plus the one sent after the move, nothing re-added")
+
+		// The full bundle into ANOTHER project of the same instance: its metric,
+		// customer and invoices already exist under `target`, so it must fail
+		// loudly and import nothing, not claim they are "already there".
+		p4 := newProject()
+		code, rep = post(p4, "", bundle)
+		assert.Equal(t, http.StatusUnprocessableEntity, code, "%v", rep)
+		assert.Contains(t, fmt.Sprint(rep["checks"]), "already exist in another project")
+		assert.Equal(t, 0, dst.count(t, `SELECT count(*) FROM events WHERE project_id=$1`, p4), "rolled back")
+		assert.Equal(t, 0, dst.count(t, `SELECT count(*) FROM customers WHERE project_id=$1`, p4))
+
+		code, body := post(p3, "", []byte("not a bundle\n"))
+		assert.Equal(t, http.StatusBadRequest, code)
+		assert.Equal(t, "BAD_BUNDLE", body["error"].(map[string]any)["code"])
+		code, _ = post(p3, "", bundle[:len(bundle)/2])
+		assert.Equal(t, http.StatusBadRequest, code, "truncated")
+		code, _ = post("", "", small)
+		assert.Equal(t, http.StatusBadRequest, code, "no project selected")
+	})
+
+	t.Run("only the import route takes a big body", func(t *testing.T) {
+		big := bytes.Repeat([]byte("x"), 6*1024*1024)
+		code, out := dst.call(t, "POST", "/v1/events", target, "application/json", big)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, code, string(out))
+		code, _ = dst.call(t, "POST", "/v1/events/batch", target, "application/json", big)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, code)
 	})
 }
 

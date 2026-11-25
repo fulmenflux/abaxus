@@ -2,6 +2,9 @@ package events
 
 import (
 	"context"
+	"errors"
+	"github.com/jackc/pgx/v5"
+	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/eventstore"
@@ -133,4 +136,21 @@ func (r *eventRepository) QuarantineEvent(ctx context.Context, evt domain.Event,
 		evt.Data.SubscriptionID, evt.Data.Value, evt.Time, evt.ReceivedAt, evt.Data.Properties, evt.ProjectID, reason,
 	)
 	return err
+}
+
+func (r *eventRepository) HardCap(ctx context.Context, projectID, customerID, metricKey string, periodStart time.Time) (CapState, bool, error) {
+	var st CapState
+	err := r.db.QueryRow(ctx, `
+		SELECT b.limit_value, COALESCE(ua.agg_value, 0), m.aggregation_type
+		  FROM budgets b
+		  JOIN metrics m ON m.key = b.metric_key AND m.project_id = b.project_id
+		  LEFT JOIN usage_aggregates ua
+		    ON ua.project_id = b.project_id AND ua.customer_id = b.customer_id
+		   AND ua.metric_key = b.metric_key AND ua.period_start = $4
+		 WHERE b.project_id = $1 AND b.customer_id = $2 AND b.metric_key = $3 AND b.hard_cap`,
+		projectID, customerID, metricKey, periodStart).Scan(&st.Limit, &st.Usage, &st.Aggregation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return st, false, nil
+	}
+	return st, err == nil, err
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domains/auditlogs"
 	"github.com/abaxus/abaxus-api/internal/domains/budgets"
 	connectorsd "github.com/abaxus/abaxus-api/internal/domains/connectors"
+	"github.com/abaxus/abaxus-api/internal/domains/creditnotes"
 	"github.com/abaxus/abaxus-api/internal/domains/customers"
 	"github.com/abaxus/abaxus-api/internal/domains/decisions"
 	"github.com/abaxus/abaxus-api/internal/domains/einvoicing"
@@ -40,7 +41,10 @@ import (
 // Build constructs and returns a fully wired fiber application.
 func Build(app *container.App) *fiber.App {
 	fiberApp := fiber.New(fiber.Config{
-		BodyLimit:             config.DefaultMaxBatchBytes,
+		// Bodies stream and the limit is the import limit; BodyGuard below holds
+		// every other route to DefaultMaxBatchBytes.
+		BodyLimit:             importLimit(app),
+		StreamRequestBody:     true,
 		ReadTimeout:           15 * time.Second,
 		WriteTimeout:          30 * time.Second,
 		IdleTimeout:           60 * time.Second,
@@ -49,6 +53,7 @@ func Build(app *container.App) *fiber.App {
 	})
 
 	mw := middleware.New(app)
+	fiberApp.Use(middleware.BodyGuard(config.DefaultMaxBatchBytes, "/v1/import"))
 
 	fiberApp.Use(cors.New(cors.Config{
 		AllowOrigins: app.Cfg.Server.CORSOrigins,
@@ -76,6 +81,7 @@ func Build(app *container.App) *fiber.App {
 	webhooksH := webhooks.New(app)
 	ingestH := ingest.New(app)
 	manifestH := manifest.New(app)
+	creditNotesH := creditnotes.New(app)
 	exportH := portabilityapi.New(app)
 	mcpServer := mcp.NewServer("abaxus", "1", mcp.Tools(app))
 	einvoicingH := einvoicing.New(app)
@@ -89,7 +95,7 @@ func Build(app *container.App) *fiber.App {
 	fiberApp.Get("/metrics", adaptor.HTTPHandler(promhttp.Handler()))
 	fiberApp.Get("/customers/:id/logo", customersH.ServeLogo)
 
-	v1 := fiberApp.Group("/v1", mw.Auth)
+	v1 := fiberApp.Group("/v1", mw.Auth, middleware.ReadOnlyGuard)
 
 	v1.Post("/events", eventsH.Ingest)
 	v1.Post("/events/batch", eventsH.IngestBatch)
@@ -123,6 +129,7 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/subscriptions/:id/amendments", subsH.ListAmendments)
 	sec.Delete("/subscriptions/:id/amendments/:amendment_id", subsH.CancelAmendment)
 
+	sec.Get("/forecast/spend", pricingH.SpendForecast)
 	sec.Post("/pricing/calculate", pricingH.Calculate)
 	sec.Post("/pricing/preview", pricingH.Preview)
 
@@ -146,6 +153,9 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/invoices/:id", invoicesH.Get)
 	sec.Get("/invoice-templates", einvoicingH.Templates)
 	sec.Get("/invoices/:id/render", einvoicingH.Render)
+	sec.Post("/invoices/:id/credit-notes", creditNotesH.Create)
+	sec.Get("/invoices/:id/credit-notes", creditNotesH.List)
+	sec.Get("/credit-notes/:id/render", einvoicingH.RenderCreditNote)
 	sec.Get("/invoices/:id/events", invoicesH.ListEvents)
 	sec.Post("/invoices/:id/send-email", invoicesH.SendEmail)
 	sec.Post("/invoices/:id/email-viewed", invoicesH.MarkEmailViewed)
@@ -156,12 +166,17 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/settings/:section/:page", settingsH.Get)
 	sec.Put("/settings/:section/:page", settingsH.Upsert)
 
+	sec.Post("/connectors/files", connectorsH.CreateFile)
+	sec.Get("/connectors/files", connectorsH.ListFile)
+	sec.Delete("/connectors/files/:id", connectorsH.DeleteFile)
+	sec.Post("/connectors/files/:id/run", connectorsH.RunFile)
 	sec.Post("/connectors/sql", connectorsH.CreateSQL)
 	sec.Get("/connectors/sql", connectorsH.ListSQL)
 	sec.Delete("/connectors/sql/:id", connectorsH.DeleteSQL)
 	sec.Post("/connectors/sql/:id/run", connectorsH.RunSQL)
 
 	sec.Get("/export", exportH.Export)
+	sec.Post("/import", exportH.Import)
 	sec.Post("/mcp", mcpServer.Handle)
 	sec.Get("/mcp", func(c *fiber.Ctx) error { return c.SendStatus(fiber.StatusMethodNotAllowed) })
 
@@ -203,4 +218,17 @@ func Build(app *container.App) *fiber.App {
 	sec.Get("/webhooks/subscriptions/:id/deliveries", webhooksH.ListDeliveries)
 
 	return fiberApp
+}
+
+// importLimit is the largest request body the server accepts anywhere (only
+// POST /v1/import may use more than DefaultMaxBatchBytes).
+func importLimit(app *container.App) int {
+	mb := app.Cfg.Server.MaxImportMB
+	if mb <= 0 {
+		mb = config.DefaultMaxImportMB
+	}
+	if n := mb * 1024 * 1024; n > config.DefaultMaxBatchBytes {
+		return n
+	}
+	return config.DefaultMaxBatchBytes
 }

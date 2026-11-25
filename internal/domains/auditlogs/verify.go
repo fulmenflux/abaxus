@@ -20,21 +20,27 @@ func Verify(ctx context.Context, repo AuditLogRepository) (domain.AuditVerifyRes
 	}
 
 	result := domain.AuditVerifyResult{Valid: true, ComputedAt: time.Now().UTC()}
-	expectedPrev := audit.GenesisHash
+	// Each project has its own chain. A scoped request verifies its project's chain; an unscoped one
+	// verifies every project's chain and reports the first break.
+	expectedPrev := map[string]string{}
 	for _, a := range items {
 		result.CheckedCount++
-		expectedHash := audit.ComputeChainHash(expectedPrev, audit.ChainInput{
+		prev, ok := expectedPrev[a.ProjectID]
+		if !ok {
+			prev = audit.GenesisHash
+		}
+		expectedHash := audit.ComputeChainHash(prev, audit.ChainInput{
 			ID: a.ID, EventType: a.EventType, EntityType: a.EntityType, EntityID: a.EntityID,
 			Actor: a.Actor, MetadataJSON: a.Metadata, CreatedAt: a.CreatedAt,
 		})
-		if a.PrevHash != expectedPrev || a.Hash != expectedHash {
+		if a.PrevHash != prev || a.Hash != expectedHash {
 			result.Valid = false
 			seq := a.Seq
 			result.BrokenAtSeq = &seq
 			result.BrokenAtID = a.ID
 			break
 		}
-		expectedPrev = a.Hash
+		expectedPrev[a.ProjectID] = a.Hash
 	}
 	return result, nil
 }

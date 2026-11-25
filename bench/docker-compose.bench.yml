@@ -66,6 +66,8 @@ services:
       MAX_BATCH_SIZE: "1000"
       # Browser origin allowed to call the API (the UI dev server).
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      FILE_DROP_ROOT: /drop
+      ENFORCE_HARD_CAPS: ${ENFORCE_HARD_CAPS:-false}
       # Tunables swept by bench/README.md; override from the shell, e.g.
       #   INGEST_FLUSHERS=8 docker compose -f bench/docker-compose.bench.yml up -d api
       INGEST_MODE: ${INGEST_MODE:-auto}
@@ -74,6 +76,8 @@ services:
       WORKER_BATCH_SIZE: ${WORKER_BATCH_SIZE:-500}
     cpus: 4
     mem_limit: 4g
+    tmpfs:
+      - /drop:mode=1777
     ports:
       - "18080:8080"
     depends_on:

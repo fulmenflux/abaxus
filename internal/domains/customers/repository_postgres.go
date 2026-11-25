@@ -23,6 +23,14 @@ func NewPostgresRepository(db *pgxpool.Pool) CustomerRepository {
 	return &postgresCustomerRepository{db: db}
 }
 
+// scopeOrDefault is the project that owns rows written by this request.
+func scopeOrDefault(ctx context.Context) string {
+	if p := middleware.ProjectIDFromContext(ctx); p != "" {
+		return p
+	}
+	return "proj_default"
+}
+
 func (r *postgresCustomerRepository) Get(ctx context.Context, id string) (*domain.CustomerDetail, error) {
 	return r.loadDetail(ctx, id)
 }
@@ -37,17 +45,17 @@ func (r *postgresCustomerRepository) loadDetail(ctx context.Context, id string) 
 		SELECT
 			c.id, c.name, c.billing_provider,
 			c.status, COALESCE(c.metadata::text, '{}'), c.currency, c.created_at, c.updated_at,
-			EXISTS(SELECT 1 FROM customer_logos cl WHERE cl.customer_id = c.id),
+			EXISTS(SELECT 1 FROM customer_logos cl WHERE cl.customer_id = c.id AND cl.project_id = c.project_id),
 			COUNT(s.id)
 		FROM customers c
-		LEFT JOIN subscriptions s ON s.customer_id = c.id AND s.status = 'active'
+		LEFT JOIN subscriptions s ON s.customer_id = c.id AND s.project_id = c.project_id AND s.status = 'active'
 		WHERE c.id = $1`
 	args := []any{id}
 	if projectID != "" {
 		q += ` AND c.project_id = $2`
 		args = append(args, projectID)
 	}
-	q += ` GROUP BY c.id, c.name, c.billing_provider,
+	q += ` GROUP BY c.project_id, c.id, c.name, c.billing_provider,
 		c.status, c.metadata, c.currency, c.created_at, c.updated_at`
 
 	err := r.db.QueryRow(ctx, q, args...).Scan(
@@ -79,7 +87,7 @@ func (r *postgresCustomerRepository) loadDetail(ctx context.Context, id string) 
 		       COALESCE(display_brand,''), COALESCE(display_last4,''),
 		       COALESCE(display_exp_month,0), COALESCE(display_exp_year,0),
 		       is_default, created_at
-		FROM payment_methods WHERE customer_id = $1 LIMIT 1`, id).Scan(
+		FROM payment_methods WHERE customer_id = $1 AND ($2 = '' OR project_id = $2) LIMIT 1`, id, projectID).Scan(
 		&pm.ID, &pm.CustomerID, &pm.Provider, &pm.Type,
 		&pm.DisplayBrand, &pm.DisplayLast4,
 		&pm.DisplayExpMonth, &pm.DisplayExpYear,
@@ -124,13 +132,13 @@ func (r *postgresCustomerRepository) Create(ctx context.Context, input domain.Cu
 		_, err = tx.Exec(ctx, `
 			INSERT INTO payment_methods
 				(id, customer_id, provider, provider_customer_id_enc, provider_payment_method_enc,
-				 type, display_brand, display_last4, display_exp_month, display_exp_year, is_default)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+				 type, display_brand, display_last4, display_exp_month, display_exp_year, is_default, project_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 			pmID, id, pm.Provider,
 			nullableString(pm.ProviderCustomerID), pm.ProviderPaymentMethod,
 			pm.Type, nullableString(pm.DisplayBrand), nullableString(pm.DisplayLast4),
 			nullableInt(pm.DisplayExpMonth), nullableInt(pm.DisplayExpYear),
-			pm.IsDefault,
+			pm.IsDefault, projectID,
 		)
 		if err != nil {
 			return nil, err
@@ -185,14 +193,14 @@ func (r *postgresCustomerRepository) List(ctx context.Context, f CustomerListFil
 		SELECT
 			c.id, c.name, c.billing_provider,
 			c.status, COALESCE(c.metadata::text, '{}'), c.currency, c.created_at, c.updated_at,
-			EXISTS(SELECT 1 FROM customer_logos cl WHERE cl.customer_id = c.id),
+			EXISTS(SELECT 1 FROM customer_logos cl WHERE cl.customer_id = c.id AND cl.project_id = c.project_id),
 			COUNT(s.id)
 		FROM customers c
-		LEFT JOIN subscriptions s ON s.customer_id = c.id AND s.status = 'active'
+		LEFT JOIN subscriptions s ON s.customer_id = c.id AND s.project_id = c.project_id AND s.status = 'active'
 		%s
-		GROUP BY c.id, c.name, c.billing_provider,
+		GROUP BY c.project_id, c.id, c.name, c.billing_provider,
 			c.status, c.metadata, c.currency, c.created_at, c.updated_at
-		ORDER BY c.id ASC
+		ORDER BY c.id ASC, c.project_id ASC
 		LIMIT $%d`, whereClause, argIdx)
 
 	rows, err := r.db.Query(ctx, query, whereArgs...)
@@ -302,8 +310,24 @@ func (r *postgresCustomerRepository) Delete(ctx context.Context, id string) (boo
 		q += ` AND project_id = $2`
 		args = append(args, pid)
 	}
-	tag, err := r.db.Exec(ctx, q, args...)
+	tx, err := r.db.Begin(ctx)
 	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	// The children are removed here: customer ids are only unique within a project, so a foreign key
+	// to customers(id) cannot cascade.
+	pid := middleware.ProjectIDFromContext(ctx)
+	for _, child := range []string{"payment_methods", "customer_logos"} {
+		if _, err := tx.Exec(ctx, `DELETE FROM `+child+` WHERE customer_id = $1 AND ($2 = '' OR project_id = $2)`, id, pid); err != nil {
+			return false, err
+		}
+	}
+	tag, err := tx.Exec(ctx, q, args...)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
 	return tag.RowsAffected() > 0, nil
@@ -316,7 +340,7 @@ func (r *postgresCustomerRepository) UpsertPaymentMethod(ctx context.Context, cu
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	if _, err := tx.Exec(ctx, `DELETE FROM payment_methods WHERE customer_id = $1`, customerID); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM payment_methods WHERE customer_id = $1 AND project_id = $2`, customerID, scopeOrDefault(ctx)); err != nil {
 		return nil, err
 	}
 
@@ -324,13 +348,13 @@ func (r *postgresCustomerRepository) UpsertPaymentMethod(ctx context.Context, cu
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO payment_methods
 			(id, customer_id, provider, provider_customer_id_enc, provider_payment_method_enc,
-			 type, display_brand, display_last4, display_exp_month, display_exp_year, is_default)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+			 type, display_brand, display_last4, display_exp_month, display_exp_year, is_default, project_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
 		pmID, customerID, rec.Provider,
 		nullableString(rec.ProviderCustomerIDEnc), rec.ProviderPaymentMethodEnc,
 		rec.Type, nullableString(rec.DisplayBrand), nullableString(rec.DisplayLast4),
 		nullableInt(rec.DisplayExpMonth), nullableInt(rec.DisplayExpYear),
-		rec.IsDefault,
+		rec.IsDefault, scopeOrDefault(ctx),
 	); err != nil {
 		return nil, err
 	}
@@ -369,18 +393,18 @@ func (r *postgresCustomerRepository) ExistsCustomer(ctx context.Context, id stri
 
 func (r *postgresCustomerRepository) UpsertLogo(ctx context.Context, id, contentType string, data []byte) error {
 	_, err := r.db.Exec(ctx, `
-		INSERT INTO customer_logos (customer_id, content_type, data, uploaded_at)
-		VALUES ($1, $2, $3, NOW())
-		ON CONFLICT (customer_id) DO UPDATE
+		INSERT INTO customer_logos (customer_id, content_type, data, uploaded_at, project_id)
+		VALUES ($1, $2, $3, NOW(), $4)
+		ON CONFLICT (project_id, customer_id) DO UPDATE
 			SET content_type = EXCLUDED.content_type,
 			    data = EXCLUDED.data,
 			    uploaded_at = NOW()`,
-		id, contentType, data)
+		id, contentType, data, scopeOrDefault(ctx))
 	return err
 }
 
 func (r *postgresCustomerRepository) DeleteLogo(ctx context.Context, id string) (bool, error) {
-	tag, err := r.db.Exec(ctx, `DELETE FROM customer_logos WHERE customer_id = $1`, id)
+	tag, err := r.db.Exec(ctx, `DELETE FROM customer_logos WHERE customer_id = $1 AND project_id = $2`, id, scopeOrDefault(ctx))
 	if err != nil {
 		return false, err
 	}
@@ -391,7 +415,8 @@ func (r *postgresCustomerRepository) GetLogo(ctx context.Context, id string) (st
 	var contentType string
 	var data []byte
 	err := r.db.QueryRow(ctx,
-		`SELECT content_type, data FROM customer_logos WHERE customer_id = $1`, id).
+		`SELECT content_type, data FROM customer_logos WHERE customer_id = $1 AND ($2 = '' OR project_id = $2)
+		 ORDER BY uploaded_at DESC LIMIT 1`, id, middleware.ProjectIDFromContext(ctx)).
 		Scan(&contentType, &data)
 	return contentType, data, err
 }

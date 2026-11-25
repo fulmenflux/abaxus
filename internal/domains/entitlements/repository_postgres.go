@@ -62,6 +62,10 @@ func (r *postgresEntitlementRepository) ListDefinitionsForPlans(ctx context.Cont
 	                 COALESCE(metric_key,''), created_at
 	          FROM entitlement_definitions
 	          WHERE (plan_id, plan_version) IN (` + strings.Join(placeholders, ",") + `)`
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		query += fmt.Sprintf(` AND project_id = $%d`, len(args)+1)
+		args = append(args, pid)
+	}
 
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {

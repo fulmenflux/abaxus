@@ -32,7 +32,8 @@ const (
 	DefaultLogLevel         = "info"
 	DefaultMaxBatchSize     = 1000
 	DefaultMaxBatchBytes    = 5 * 1024 * 1024 // 5 MB
-	DefaultDedupWindowHours = 24              // Deprecated: replaced by DefaultIdempotencyHorizonDays.
+	DefaultMaxImportMB      = 512
+	DefaultDedupWindowHours = 24 // Deprecated: replaced by DefaultIdempotencyHorizonDays.
 
 	// DefaultIdempotencyHorizonDays is how long an idempotency key is kept.
 	// Keys must outlive the period a customer can dispute or backfill, so the
@@ -59,6 +60,8 @@ const (
 
 	APIKeyPrefixPublishable = "mbp_pub_"
 	APIKeyPrefixSecret      = "mbp_sec_"
+	// APIKeyPrefixReadOnly marks keys that can read and ask questions but not change anything.
+	APIKeyPrefixReadOnly = "mbp_ro_"
 
 	ConsistencyEventual = "eventual"
 	ConsistencyExact    = "exact"
@@ -129,6 +132,9 @@ type ServerConfig struct {
 	LogLevel string `yaml:"log_level"`
 	// CORSOrigins is a comma-separated list of allowed origins. "*" permits all.
 	CORSOrigins string `yaml:"cors_origins"`
+	// MaxImportMB is the largest bundle POST /v1/import accepts, in megabytes.
+	// Every other endpoint keeps the small request limit. Defaults to 512.
+	MaxImportMB int `yaml:"max_import_mb"`
 }
 
 // DatabaseConfig holds PostgreSQL connection settings.
@@ -224,6 +230,16 @@ type EventsConfig struct {
 	// mode. Defaults to 4.
 	IngestFlushers int `yaml:"ingest_flushers"`
 
+	// EnforceHardCaps makes ingest refuse events that would take a customer
+	// past a hard-cap budget (HTTP 429 BUDGET_CAP_REACHED). Off by default.
+	// Usage is read from a per-replica cache (a few seconds old), so a cap can
+	// be overshot by what other replicas accept in that time.
+	EnforceHardCaps bool `yaml:"enforce_hard_caps"`
+
+	// FileDropRoot is the directory file sources may watch (one sub-folder per
+	// source). Empty turns file drop off.
+	FileDropRoot string `yaml:"file_drop_root"`
+
 	// WorkerConcurrency is the number of parallel queue consumers. Defaults to 4.
 	WorkerConcurrency int `yaml:"worker_concurrency"`
 	// WorkerBatchSize is the number of events each consumer commits in one
@@ -267,6 +283,7 @@ func defaults() Config {
 			Port:        DefaultPort,
 			LogLevel:    DefaultLogLevel,
 			CORSOrigins: "http://localhost:3000",
+			MaxImportMB: DefaultMaxImportMB,
 		},
 		Events: EventsConfig{
 			MaxBatchSize:     DefaultMaxBatchSize,

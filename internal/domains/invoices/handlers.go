@@ -10,6 +10,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/domains/pricing"
+	"github.com/abaxus/abaxus-api/internal/domains/wallets"
 	"github.com/abaxus/abaxus-api/internal/payments"
 	"github.com/gofiber/fiber/v2"
 	"github.com/jackc/pgx/v5"
@@ -28,7 +29,7 @@ func New(app *container.App) *Handler {
 	calc := Calculator(func(ctx context.Context, req domain.CalculateRequest) (*domain.CalculationResult, error) {
 		return pricing.Compute(ctx, app.DB, req)
 	})
-	svc := newInvoiceService(repo, calc, payments.NewService(app.DB, app.Cfg.Security.EncryptionKey, payments.DefaultRegistry()), app.Log)
+	svc := newInvoiceService(repo, calc, payments.NewService(app.DB, app.Cfg.Security.EncryptionKey, payments.DefaultRegistry()), wallets.NewService(app.DB), app.Log)
 	return &Handler{svc: svc, log: app.Log}
 }
 

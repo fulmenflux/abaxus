@@ -1,15 +1,29 @@
 package test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
+	_ "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
+	colmetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestConnectorsOverHTTP(t *testing.T) {
@@ -85,10 +99,10 @@ func TestConnectorsOverHTTP(t *testing.T) {
 		eventually(t, 10*time.Second, "second pod counted", func() bool { return sum("llm_tokens") == "2000.0000" })
 	})
 
-	t.Run("OTLP protobuf and cumulative sums are refused with a reason", func(t *testing.T) {
-		code, m := post("/v1/otlp/v1/metrics", "application/x-protobuf", "x")
+	t.Run("an unsupported content type and cumulative sums are refused with a reason", func(t *testing.T) {
+		code, m := post("/v1/otlp/v1/metrics", "text/plain", "x")
 		assert.Equal(t, http.StatusUnsupportedMediaType, code)
-		assert.Contains(t, m["error"].(map[string]any)["message"], "json")
+		assert.Contains(t, m["error"].(map[string]any)["message"], "protobuf")
 
 		code, m = post("/v1/otlp/v1/metrics", "application/json",
 			`{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"c","sum":{"aggregationTemporality":2,"dataPoints":[
@@ -186,5 +200,250 @@ func TestSQLSourceConnector(t *testing.T) {
 		assert.Equal(t, http.StatusNoContent, code)
 		code, _ = st.json(t, "POST", "/v1/connectors/sql/"+id+"/run", nil)
 		assert.Equal(t, http.StatusNotFound, code)
+	})
+}
+
+func TestOTLPProtobuf(t *testing.T) {
+	st := startIngestStacks(t)["direct"]
+	ctx := context.Background()
+	cust := st.nextID("otlp-pb")
+
+	point := func(nano uint64, v int64) *metricspb.NumberDataPoint {
+		return &metricspb.NumberDataPoint{
+			TimeUnixNano: nano,
+			Value:        &metricspb.NumberDataPoint_AsInt{AsInt: v},
+			Attributes: []*commonpb.KeyValue{
+				{Key: "customer_id", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: cust}}},
+			},
+		}
+	}
+	req := &colmetrics.ExportMetricsServiceRequest{ResourceMetrics: []*metricspb.ResourceMetrics{{
+		ScopeMetrics: []*metricspb.ScopeMetrics{{Metrics: []*metricspb.Metric{
+			{Name: "pb_tokens", Data: &metricspb.Metric_Sum{Sum: &metricspb.Sum{
+				AggregationTemporality: metricspb.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA,
+				DataPoints:             []*metricspb.NumberDataPoint{point(uint64(time.Now().UnixNano()), 700)},
+			}}},
+			{Name: "pb_cumulative", Data: &metricspb.Metric_Sum{Sum: &metricspb.Sum{
+				AggregationTemporality: metricspb.AggregationTemporality_AGGREGATION_TEMPORALITY_CUMULATIVE,
+				DataPoints:             []*metricspb.NumberDataPoint{point(uint64(time.Now().UnixNano()), 5)},
+			}}},
+		}}},
+	}}}
+	body, err := proto.Marshal(req)
+	require.NoError(t, err)
+
+	total := func() string {
+		var v string
+		_ = st.db.QueryRow(ctx, `SELECT COALESCE(sum(agg_value),0)::numeric(30,2)::text FROM usage_aggregates WHERE customer_id=$1 AND metric_key='pb_tokens'`, cust).Scan(&v)
+		return v
+	}
+
+	t.Run("a protobuf export is counted and answered in protobuf", func(t *testing.T) {
+		code, out := st.call(t, "POST", "/v1/otlp/v1/metrics", "", "application/x-protobuf", body)
+		require.Equal(t, http.StatusOK, code)
+		var resp colmetrics.ExportMetricsServiceResponse
+		require.NoError(t, proto.Unmarshal(out, &resp))
+		require.NotNil(t, resp.PartialSuccess, "the cumulative sum is reported as rejected")
+		assert.EqualValues(t, 1, resp.PartialSuccess.RejectedDataPoints+0*1)
+		assert.Contains(t, resp.PartialSuccess.ErrorMessage, "cumulative")
+		eventually(t, 10*time.Second, "counted", func() bool { return total() == "700.00" })
+	})
+
+	t.Run("a retried protobuf export counts once", func(t *testing.T) {
+		code, _ := st.call(t, "POST", "/v1/otlp/v1/metrics", "", "application/x-protobuf", body)
+		require.Equal(t, http.StatusOK, code)
+		time.Sleep(300 * time.Millisecond)
+		assert.Equal(t, "700.00", total())
+	})
+
+	t.Run("gzip, which collectors use by default", func(t *testing.T) {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		_, _ = zw.Write(body)
+		require.NoError(t, zw.Close())
+		hreq := httptest.NewRequest(http.MethodPost, "/v1/otlp/v1/metrics", &buf)
+		hreq.Header.Set("Authorization", "Bearer "+testMasterKey)
+		hreq.Header.Set("Content-Type", "application/x-protobuf")
+		hreq.Header.Set("Content-Encoding", "gzip")
+		resp, err := st.app.Test(hreq, 20000)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		time.Sleep(300 * time.Millisecond)
+		assert.Equal(t, "700.00", total(), "same ids, still one count")
+	})
+
+	t.Run("garbage protobuf is a 400", func(t *testing.T) {
+		code, _ := st.call(t, "POST", "/v1/otlp/v1/metrics", "", "application/x-protobuf", []byte{0xff, 0xff, 0xff})
+		assert.Equal(t, http.StatusBadRequest, code)
+	})
+}
+
+func TestFileDropConnector(t *testing.T) {
+	st := startIngestStacks(t)["direct"]
+	ctx := context.Background()
+	cust := st.nextID("file")
+
+	total := func() string {
+		var v string
+		_ = st.db.QueryRow(ctx, `SELECT COALESCE(sum(agg_value),0)::numeric(30,2)::text FROM usage_aggregates WHERE customer_id=$1 AND metric_key='file_units'`, cust).Scan(&v)
+		return v
+	}
+	good := map[string]any{"name": "drop", "folder": "usage_drop",
+		"mapping": map[string]any{"id": "rid", "subject": "acct", "type_name": "file_units", "value": "n"}}
+
+	t.Run("a folder name is a name, not a path", func(t *testing.T) {
+		for _, f := range []string{"../etc", "a/b", "", ".hidden", "/abs"} {
+			in := map[string]any{"name": "x", "folder": f, "mapping": good["mapping"]}
+			code, _ := st.json(t, "POST", "/v1/connectors/files", in)
+			assert.Equal(t, http.StatusBadRequest, code, f)
+		}
+	})
+
+	code, src := st.json(t, "POST", "/v1/connectors/files", good)
+	require.Equal(t, http.StatusCreated, code, "%v", src)
+	id := src["id"].(string)
+	dir := filepath.Join(st.drop, "usage_drop")
+	for _, d := range []string{"", "processed", "failed"} {
+		_, err := os.Stat(filepath.Join(dir, d))
+		require.NoError(t, err, "folder %q is created", d)
+	}
+
+	drop := func(name, body string, age time.Duration) {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o640))
+		old := time.Now().Add(-age)
+		require.NoError(t, os.Chtimes(p, old, old))
+	}
+	run := func() map[string]any {
+		code, s := st.json(t, "POST", "/v1/connectors/files/"+id+"/run", nil)
+		require.Equal(t, http.StatusOK, code, "%v", s)
+		return s
+	}
+	exists := func(p string) bool { _, err := os.Stat(filepath.Join(dir, p)); return err == nil }
+
+	t.Run("a settled file is ingested and moved to processed", func(t *testing.T) {
+		drop("a.ndjson", `{"rid":"f1","acct":"`+cust+`","n":5}`+"\n"+`{"rid":"f2","acct":"`+cust+`","n":7}`+"\n"+`{"rid":"f3","n":1}`+"\n", time.Minute)
+		s := run()
+		assert.EqualValues(t, 2, s["accepted"])
+		assert.EqualValues(t, 1, s["rejected"], "the record with no customer is reported")
+		eventually(t, 10*time.Second, "counted", func() bool { return total() == "12.00" })
+		assert.False(t, exists("a.ndjson"))
+		assert.True(t, exists("processed/a.ndjson"))
+	})
+
+	t.Run("the same file dropped again counts nothing twice", func(t *testing.T) {
+		drop("a2.ndjson", `{"rid":"f1","acct":"`+cust+`","n":5}`+"\n", time.Minute)
+		s := run()
+		assert.EqualValues(t, 1, s["duplicate"])
+		time.Sleep(200 * time.Millisecond)
+		assert.Equal(t, "12.00", total())
+	})
+
+	t.Run("a file still being written is left alone", func(t *testing.T) {
+		drop("fresh.ndjson", `{"rid":"f9","acct":"`+cust+`","n":1}`+"\n", 0)
+		run()
+		assert.True(t, exists("fresh.ndjson"), "too new: it may still be written")
+	})
+
+	t.Run("a broken file goes to failed with the reason beside it", func(t *testing.T) {
+		drop("broken.ndjson", "this is not json\n", time.Minute)
+		run()
+		assert.False(t, exists("broken.ndjson"))
+		assert.True(t, exists("failed/broken.ndjson"))
+		b, err := os.ReadFile(filepath.Join(dir, "failed", "broken.ndjson.error.txt"))
+		require.NoError(t, err)
+		assert.Contains(t, string(b), "record 1")
+	})
+
+	t.Run("a JSON array file works and other files are ignored", func(t *testing.T) {
+		drop("arr.json", `[{"rid":"g1","acct":"`+cust+`","n":3}]`, time.Minute)
+		drop("notes.txt", "ignore me", time.Minute)
+		s := run()
+		assert.EqualValues(t, 1, s["accepted"])
+		assert.True(t, exists("notes.txt"))
+	})
+
+	t.Run("listed, then deleted", func(t *testing.T) {
+		_, out := st.json(t, "GET", "/v1/connectors/files", nil)
+		assert.Equal(t, true, out["enabled"])
+		code, _ := st.json(t, "DELETE", "/v1/connectors/files/"+id, nil)
+		assert.Equal(t, http.StatusNoContent, code)
+	})
+}
+
+func TestSQLSourceMySQL(t *testing.T) {
+	st := startIngestStacks(t)["direct"]
+	ctx := context.Background()
+
+	ctr, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: testcontainers.ContainerRequest{
+			Image:        "mysql:8.4",
+			ExposedPorts: []string{"3306/tcp"},
+			Env:          map[string]string{"MYSQL_ROOT_PASSWORD": "pw", "MYSQL_DATABASE": "app"},
+			WaitingFor: wait.ForAll(
+				wait.ForLog("port: 3306  MySQL Community Server").WithStartupTimeout(3*time.Minute),
+				wait.ForListeningPort("3306/tcp"),
+			),
+		},
+		Started: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ctr.Terminate(context.Background()) })
+	host, err := ctr.Host(ctx)
+	require.NoError(t, err)
+	port, err := ctr.MappedPort(ctx, "3306/tcp")
+	require.NoError(t, err)
+
+	var db *sql.DB
+	require.Eventually(t, func() bool {
+		var err error
+		db, err = sql.Open("mysql", fmt.Sprintf("root:pw@tcp(%s:%s)/app", host, port.Port()))
+		return err == nil && db.PingContext(ctx) == nil
+	}, 60*time.Second, time.Second)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, `CREATE TABLE usage_log (id BIGINT AUTO_INCREMENT PRIMARY KEY, acct VARCHAR(64) NOT NULL, tokens DECIMAL(12,2) NOT NULL, ts DATETIME NOT NULL)`)
+	require.NoError(t, err)
+	cust := st.nextID("mysql")
+	for i := 0; i < 3; i++ {
+		_, err = db.ExecContext(ctx, `INSERT INTO usage_log (acct, tokens, ts) VALUES (?, 10.50, UTC_TIMESTAMP())`, cust)
+		require.NoError(t, err)
+	}
+
+	code, src := st.json(t, "POST", "/v1/connectors/sql", map[string]any{
+		"name": "mysql-usage", "dsn": fmt.Sprintf("mysql://root:pw@%s:%s/app", host, port.Port()),
+		"query": "SELECT id, acct, tokens, ts FROM usage_log", "cursor_column": "id",
+		"mapping": map[string]any{"id": "id", "subject": "acct", "type_name": "mysql_tokens", "value": "tokens", "time": "ts"},
+	})
+	require.Equal(t, http.StatusCreated, code, "%v", src)
+	id := src["id"].(string)
+	run := func() map[string]any {
+		code, s := st.json(t, "POST", "/v1/connectors/sql/"+id+"/run", nil)
+		require.Equal(t, http.StatusOK, code, "%v", s)
+		return s
+	}
+	total := func() string {
+		var v string
+		_ = st.db.QueryRow(ctx, `SELECT COALESCE(sum(agg_value),0)::numeric(30,2)::text FROM usage_aggregates WHERE customer_id=$1 AND metric_key='mysql_tokens'`, cust).Scan(&v)
+		return v
+	}
+
+	assert.EqualValues(t, 3, run()["accepted"])
+	eventually(t, 10*time.Second, "counted", func() bool { return total() == "31.50" })
+
+	_, err = db.ExecContext(ctx, `INSERT INTO usage_log (acct, tokens, ts) VALUES (?, 1.00, UTC_TIMESTAMP())`, cust)
+	require.NoError(t, err)
+	s := run()
+	assert.EqualValues(t, 1, s["accepted"])
+	assert.EqualValues(t, 1, s["duplicate"], "the row at the position is read again and deduplicated")
+	eventually(t, 10*time.Second, "counted", func() bool { return total() == "32.50" })
+
+	t.Run("a write cannot get through", func(t *testing.T) {
+		code, _ := st.json(t, "POST", "/v1/connectors/sql", map[string]any{
+			"name": "mysql-bad", "dsn": fmt.Sprintf("mysql://root:pw@%s:%s/app", host, port.Port()),
+			"query": "SELECT * FROM missing_table", "cursor_column": "id",
+			"mapping": map[string]any{"id": "id", "subject": "acct", "type_name": "x"},
+		})
+		assert.Equal(t, http.StatusBadRequest, code, "the test run proves the query before saving")
 	})
 }

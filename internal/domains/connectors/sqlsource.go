@@ -57,8 +57,8 @@ func (in *SQLSourceInput) Validate() error {
 	switch {
 	case strings.TrimSpace(in.Name) == "":
 		return errors.New("name is required")
-	case !strings.HasPrefix(in.DSN, "postgres://") && !strings.HasPrefix(in.DSN, "postgresql://"):
-		return errors.New("dsn must be a postgres:// connection string (only PostgreSQL is supported)")
+	case engineOf(in.DSN) == "":
+		return errors.New("dsn must be a postgres:// or mysql:// connection string")
 	case strings.TrimSpace(in.Query) == "":
 		return errors.New("query is required")
 	case strings.Contains(in.Query, ";"):
@@ -119,9 +119,27 @@ type row struct {
 	cur string
 }
 
+// engineOf names the database a connection string is for: "postgres", "mysql", or "".
+func engineOf(dsn string) string {
+	switch {
+	case strings.HasPrefix(dsn, "postgres://"), strings.HasPrefix(dsn, "postgresql://"):
+		return "postgres"
+	case strings.HasPrefix(dsn, "mysql://"):
+		return "mysql"
+	}
+	return ""
+}
+
 // fetch reads up to limit rows after cursor from the source database, in a
 // read-only transaction with a timeout.
 func fetch(ctx context.Context, dsn, userQuery, cursorColumn string, cursor *string, limit int) ([]row, error) {
+	if engineOf(dsn) == "mysql" {
+		return fetchMySQL(ctx, dsn, userQuery, cursorColumn, cursor, limit)
+	}
+	return fetchPostgres(ctx, dsn, userQuery, cursorColumn, cursor, limit)
+}
+
+func fetchPostgres(ctx context.Context, dsn, userQuery, cursorColumn string, cursor *string, limit int) ([]row, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	conn, err := pgx.Connect(ctx, dsn)
@@ -287,8 +305,13 @@ func (s *SQLService) poll(ctx context.Context, id, projectID, enc string) (sum S
 		case len(sum.Errors) > 0:
 			msg = fmt.Sprintf("%d rows skipped: %s", sum.Rejected, sum.Errors[0])
 		}
-		_, _ = s.db.Exec(context.Background(),
-			`UPDATE sql_sources SET last_run_at=now(), last_error=NULLIF($2,''), last_rows=$3 WHERE id=$1`, id, msg, sum.Received)
+		_, _ = s.db.Exec(context.Background(), `
+			UPDATE sql_sources SET last_run_at = now(),
+			  last_error = CASE WHEN $3 = 0 AND $2 = '' THEN
+			                 CASE WHEN last_error LIKE '% skipped:%' THEN last_error ELSE NULL END
+			               ELSE NULLIF($2,'') END,
+			  last_rows = CASE WHEN $3 = 0 AND $2 = '' THEN last_rows ELSE $3 END
+			WHERE id = $1`, id, msg, sum.Received)
 	}()
 
 	src, err := scanSource(s.db.QueryRow(ctx, selectSource+` WHERE id=$1`, id))

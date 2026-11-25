@@ -38,6 +38,7 @@ func register(t Template) { registry[t.ID()] = t }
 func init() {
 	register(ublTemplate{id: "ubl-peppol-bis3", name: "Peppol BIS Billing 3.0 (UBL 2.1)", profile: peppolProfile})
 	register(ublTemplate{id: "xrechnung-ubl", name: "XRechnung 3.0 (UBL)", profile: xrechnungProfile, strict: true})
+	register(ciiTemplate{})
 	register(htmlTemplate{})
 }
 
@@ -46,8 +47,7 @@ func Get(id string) (Template, bool) { t, ok := registry[id]; return t, ok }
 
 // planned are formats the engine is designed for but does not render yet.
 var planned = []Info{
-	{ID: "facturx", Name: "Factur-X / ZUGFeRD (PDF/A-3 with CII XML)", Status: "planned", Note: "needs a PDF/A-3 writer"},
-	{ID: "cii-en16931", Name: "UN/CEFACT CII (EN 16931)", Status: "planned"},
+	{ID: "facturx", Name: "Factur-X / ZUGFeRD (PDF/A-3 with CII XML)", Status: "planned", Note: "needs a PDF/A-3 writer; the CII XML it carries is available as cii-en16931"},
 	{ID: "fatturapa", Name: "FatturaPA (Italy, SdI)", Status: "planned"},
 	{ID: "ksef-fa3", Name: "KSeF FA(3) (Poland)", Status: "planned"},
 }
@@ -111,19 +111,29 @@ var ublFuncs = template.FuncMap{
 }
 
 var ublTmpl = template.Must(template.New("ubl").Funcs(ublFuncs).Parse(`<?xml version="1.0" encoding="UTF-8"?>
-<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+{{if .Credit}}<CreditNote xmlns="urn:oasis:names:specification:ubl:schema:xsd:CreditNote-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">{{else}}<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2" xmlns:cac="urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2" xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">{{end}}
   <cbc:CustomizationID>{{.Profile}}</cbc:CustomizationID>
   <cbc:ProfileID>` + peppolProcess + `</cbc:ProfileID>
   <cbc:ID>{{esc .Inv.Number}}</cbc:ID>
   <cbc:IssueDate>{{date .Inv.IssueDate}}</cbc:IssueDate>
+{{- if .Credit}}
+  <cbc:CreditNoteTypeCode>381</cbc:CreditNoteTypeCode>
+  {{- if .Inv.Reason}}
+  <cbc:Note>{{esc .Inv.Reason}}</cbc:Note>{{end}}
+{{- else}}
   <cbc:DueDate>{{date .Inv.DueDate}}</cbc:DueDate>
   <cbc:InvoiceTypeCode>380</cbc:InvoiceTypeCode>
+{{- end}}
   <cbc:DocumentCurrencyCode>{{.Inv.Currency}}</cbc:DocumentCurrencyCode>
   <cbc:BuyerReference>{{if .Inv.BuyerReference}}{{esc .Inv.BuyerReference}}{{else}}{{esc .Inv.Number}}{{end}}</cbc:BuyerReference>
   <cac:InvoicePeriod>
     <cbc:StartDate>{{date .Inv.PeriodStart}}</cbc:StartDate>
     <cbc:EndDate>{{date .Inv.PeriodEnd}}</cbc:EndDate>
   </cac:InvoicePeriod>
+  {{- if .Credit}}
+  <cac:BillingReference>
+    <cac:InvoiceDocumentReference><cbc:ID>{{esc .Inv.OriginalNumber}}</cbc:ID></cac:InvoiceDocumentReference>
+  </cac:BillingReference>{{end}}
   <cac:AccountingSupplierParty>
     <cac:Party>
       <cbc:EndpointID schemeID="EM">{{esc .Inv.Seller.Email}}</cbc:EndpointID>
@@ -171,50 +181,61 @@ var ublTmpl = template.Must(template.New("ubl").Funcs(ublFuncs).Parse(`<?xml ver
     <cbc:PaymentMeansCode>58</cbc:PaymentMeansCode>
     <cac:PayeeFinancialAccount><cbc:ID>{{esc .Inv.Seller.IBAN}}</cbc:ID></cac:PayeeFinancialAccount>
   </cac:PaymentMeans>{{end}}
-  <cac:PaymentTerms><cbc:Note>Payable within {{.Days}} days of the invoice date</cbc:Note></cac:PaymentTerms>
+  {{- if not .Credit}}
+  <cac:PaymentTerms><cbc:Note>Payable within {{.Days}} days of the invoice date</cbc:Note></cac:PaymentTerms>{{end}}
   <cac:TaxTotal>
     <cbc:TaxAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Tax}}</cbc:TaxAmount>
+    {{- range .Inv.TaxGroups}}
     <cac:TaxSubtotal>
-      <cbc:TaxableAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Net}}</cbc:TaxableAmount>
-      <cbc:TaxAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Tax}}</cbc:TaxAmount>
+      <cbc:TaxableAmount currencyID="{{$.Inv.Currency}}">{{money .Taxable}}</cbc:TaxableAmount>
+      <cbc:TaxAmount currencyID="{{$.Inv.Currency}}">{{money .Tax}}</cbc:TaxAmount>
       <cac:TaxCategory>
-        <cbc:ID>{{.Inv.TaxCategory}}</cbc:ID>
-        <cbc:Percent>{{qty .Inv.TaxRate}}</cbc:Percent>
-        {{- if .Inv.ExemptionNote}}
-        <cbc:TaxExemptionReason>{{esc .Inv.ExemptionNote}}</cbc:TaxExemptionReason>{{end}}
+        <cbc:ID>{{.Category}}</cbc:ID>
+        <cbc:Percent>{{qty .Rate}}</cbc:Percent>
+        {{- if .Exemption}}
+        <cbc:TaxExemptionReason>{{esc .Exemption}}</cbc:TaxExemptionReason>{{end}}
         <cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>
       </cac:TaxCategory>
     </cac:TaxSubtotal>
+    {{- end}}
   </cac:TaxTotal>
   <cac:LegalMonetaryTotal>
     <cbc:LineExtensionAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Net}}</cbc:LineExtensionAmount>
     <cbc:TaxExclusiveAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Net}}</cbc:TaxExclusiveAmount>
     <cbc:TaxInclusiveAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Gross}}</cbc:TaxInclusiveAmount>
-    <cbc:PayableAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Gross}}</cbc:PayableAmount>
+    {{- if .Inv.Prepaid.IsPositive}}
+    <cbc:PrepaidAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Prepaid}}</cbc:PrepaidAmount>{{end}}
+    <cbc:PayableAmount currencyID="{{.Inv.Currency}}">{{money .Inv.Payable}}</cbc:PayableAmount>
   </cac:LegalMonetaryTotal>
 {{- range .Inv.Lines}}
-  <cac:InvoiceLine>
+  <cac:{{$.LineTag}}>
     <cbc:ID>{{.ID}}</cbc:ID>
-    <cbc:InvoicedQuantity unitCode="{{.UnitCode}}">{{qty .Quantity}}</cbc:InvoicedQuantity>
+    <cbc:{{$.QtyTag}} unitCode="{{.UnitCode}}">{{qty .Quantity}}</cbc:{{$.QtyTag}}>
     <cbc:LineExtensionAmount currencyID="{{$.Inv.Currency}}">{{money .NetAmount}}</cbc:LineExtensionAmount>
     <cac:Item>
       <cbc:Name>{{esc .Name}}</cbc:Name>
       <cac:ClassifiedTaxCategory>
-        <cbc:ID>{{$.Inv.TaxCategory}}</cbc:ID>
-        <cbc:Percent>{{qty $.Inv.TaxRate}}</cbc:Percent>
+        <cbc:ID>{{.TaxCategory}}</cbc:ID>
+        <cbc:Percent>{{qty .TaxRate}}</cbc:Percent>
         <cac:TaxScheme><cbc:ID>VAT</cbc:ID></cac:TaxScheme>
       </cac:ClassifiedTaxCategory>
     </cac:Item>
     <cac:Price><cbc:PriceAmount currencyID="{{$.Inv.Currency}}">{{qty .UnitPrice}}</cbc:PriceAmount></cac:Price>
-  </cac:InvoiceLine>
+  </cac:{{$.LineTag}}>
 {{- end}}
-</Invoice>
+{{if .Credit}}</CreditNote>{{else}}</Invoice>{{end}}
 `))
 
 func (t ublTemplate) Render(inv Invoice) ([]byte, error) {
 	days := int(inv.DueDate.Sub(inv.IssueDate).Hours() / 24)
 	var b bytes.Buffer
-	err := ublTmpl.Execute(&b, map[string]any{"Inv": inv, "Profile": t.profile, "Days": days})
+	credit := inv.Kind == KindCreditNote
+	lineTag, qtyTag := "InvoiceLine", "InvoicedQuantity"
+	if credit {
+		lineTag, qtyTag = "CreditNoteLine", "CreditedQuantity"
+	}
+	err := ublTmpl.Execute(&b, map[string]any{"Inv": inv, "Profile": t.profile, "Days": days,
+		"Credit": credit, "LineTag": lineTag, "QtyTag": qtyTag})
 	if err != nil {
 		return nil, fmt.Errorf("render %s: %w", t.id, err)
 	}

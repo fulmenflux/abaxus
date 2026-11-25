@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/abaxus/abaxus-api/internal/projectctx"
 
 	"github.com/abaxus/abaxus-api/internal/encryption"
 	"github.com/jackc/pgx/v5"
@@ -35,7 +36,8 @@ func NewService(db *pgxpool.Pool, encryptionKey string, registry *ProvidersRegis
 func (s *Service) billingProviderFor(ctx context.Context, customerID string) (string, error) {
 	var providerName string
 	err := s.db.QueryRow(ctx,
-		`SELECT billing_provider FROM customers WHERE id = $1`, customerID).
+		`SELECT billing_provider FROM customers WHERE id = $1 AND ($2 = '' OR project_id = $2)`,
+		customerID, projectctx.From(ctx)).
 		Scan(&providerName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", fmt.Errorf("customer %q not found", customerID)
@@ -136,9 +138,9 @@ func (s *Service) paymentCredentialsFor(ctx context.Context, customerID string) 
 	var pmEnc, custEnc *string
 	err := s.db.QueryRow(ctx,
 		`SELECT provider_payment_method_enc, provider_customer_id_enc FROM payment_methods
-		 WHERE customer_id = $1
+		 WHERE customer_id = $1 AND ($2 = '' OR project_id = $2)
 		 ORDER BY is_default DESC, created_at ASC
-		 LIMIT 1`, customerID).
+		 LIMIT 1`, customerID, projectctx.From(ctx)).
 		Scan(&pmEnc, &custEnc)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return paymentCredentials{}, ErrNoPaymentMethod

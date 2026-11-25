@@ -3,6 +3,7 @@ package middleware
 
 import (
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/apperr"
@@ -83,7 +84,9 @@ func (m *Middleware) Auth(c *fiber.Ctx) error {
 		// X-Project-ID the request is scoped to that project. This lets the UI
 		// switch project context without issuing per-project API keys.
 		c.Locals(apiKeyLocalsKey, &domain.APIKey{KeyType: "secret", Name: "master"})
-		if pid := c.Get("X-Project-ID"); pid != "" {
+		// c.Get returns a string that points into fasthttp's request buffer, which is reused once the handler
+		// returns. The project is read after that (audit entries are written asynchronously), so copy it.
+		if pid := strings.Clone(c.Get("X-Project-ID")); pid != "" {
 			c.SetUserContext(WithProjectID(c.UserContext(), pid))
 		}
 		return c.Next()
@@ -127,6 +130,40 @@ func RequireSecret(c *fiber.Ctx) error {
 			"This endpoint requires a secret API key", "")
 	}
 	return c.Next()
+}
+
+// KeyTypeReadOnly is a key that can read and ask questions but not change anything.
+const KeyTypeReadOnly = "read"
+
+// readOnlyPOSTs are POST endpoints that only compute or answer. A read-only
+// key may call them. /v1/mcp is here because the MCP server itself hides and
+// refuses every tool that changes something for such a key.
+var readOnlyPOSTs = map[string]bool{
+	"/v1/mcp":               true,
+	"/v1/decisions/check":   true,
+	"/v1/pricing/calculate": true,
+	"/v1/pricing/preview":   true,
+	"/v1/usage/compute":     true,
+	"/v1/usage/verify":      true,
+}
+
+// ReadOnlyGuard stops a read-only key from changing anything: it allows GET and
+// HEAD and the question-answering POSTs above, and refuses the rest. It runs on
+// the whole /v1 group, so ingest endpoints are covered too.
+func ReadOnlyGuard(c *fiber.Ctx) error {
+	key, _ := c.Locals(apiKeyLocalsKey).(*domain.APIKey)
+	if key == nil || key.KeyType != KeyTypeReadOnly {
+		return c.Next()
+	}
+	switch c.Method() {
+	case fiber.MethodGet, fiber.MethodHead, fiber.MethodOptions:
+		return c.Next()
+	}
+	if c.Method() == fiber.MethodPost && readOnlyPOSTs[c.Path()] {
+		return c.Next()
+	}
+	return apperr.WriteError(c, fiber.StatusForbidden, "READ_ONLY_KEY",
+		"This key is read-only and cannot change anything", "")
 }
 
 // GetAPIKey is a convenience helper that returns the authenticated key from locals.

@@ -67,6 +67,8 @@ Nothing to configure for the defaults. Keys, in `abaxus.yaml` or as environment 
 | `events.worker_batch_size` | `WORKER_BATCH_SIZE` | `500` | events per worker transaction |
 | `events.worker_max_attempts` | `WORKER_MAX_ATTEMPTS` | `5` | retries before a message is parked `dead` |
 | `events.max_batch_size` | `MAX_BATCH_SIZE` | `1000` | events per batch request |
+| `events.enforce_hard_caps` | `ENFORCE_HARD_CAPS` | `false` | refuse events past a hard-cap budget (429); see project-setup.md |
+| `events.file_drop_root` | `FILE_DROP_ROOT` | empty | folder file sources may watch; see connectors.md |
 | `events.dedup_window_hours` | `DEDUP_WINDOW_HOURS` | ignored | **deprecated**, replaced by the horizon |
 
 Producers: send a stable `id` per event. Send `source` if two systems might reuse ids. `time` is optional.

@@ -52,6 +52,9 @@ func applyEnv(cfg *Config) {
 	overrideInt(&cfg.Events.IdempotencyHorizonDays, "IDEMPOTENCY_HORIZON_DAYS")
 	overrideStr(&cfg.Events.IngestMode, "INGEST_MODE")
 	overrideInt(&cfg.Events.IngestFlushers, "INGEST_FLUSHERS")
+	overrideInt(&cfg.Server.MaxImportMB, "MAX_IMPORT_MB")
+	overrideBool(&cfg.Events.EnforceHardCaps, "ENFORCE_HARD_CAPS")
+	overrideStr(&cfg.Events.FileDropRoot, "FILE_DROP_ROOT")
 	overrideInt(&cfg.Events.WorkerConcurrency, "WORKER_CONCURRENCY")
 	overrideInt(&cfg.Events.WorkerBatchSize, "WORKER_BATCH_SIZE")
 	overrideInt(&cfg.Events.WorkerMaxAttempts, "WORKER_MAX_ATTEMPTS")
@@ -114,6 +117,14 @@ func overrideInt(field *int, key string) {
 	if v := os.Getenv(key); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			*field = n
+		}
+	}
+}
+
+func overrideBool(field *bool, key string) {
+	if v := os.Getenv(key); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			*field = b
 		}
 	}
 }

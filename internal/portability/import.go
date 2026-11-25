@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/domains/events"
 	"github.com/abaxus/abaxus-api/internal/eventstore"
+	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
@@ -180,7 +182,7 @@ func genericInsert(kind string) (sql string, withProject bool, ok bool) {
 	table := map[string]string{
 		KindMetric: "metrics", KindPlan: "price_plans", KindEntitlement: "entitlement_definitions",
 		KindCustomer: "customers", KindSubscription: "subscriptions", KindAmendment: "subscription_amendments",
-		KindBudget: "budgets", KindBudgetAlert: "budget_alerts", KindInvoice: "invoices", KindInvoiceEvent: "invoice_events",
+		KindBudget: "budgets", KindBudgetAlert: "budget_alerts", KindInvoice: "invoices", KindInvoiceEvent: "invoice_events", KindCreditNote: "credit_notes",
 	}[kind]
 	if table == "" {
 		return "", false, false
@@ -259,8 +261,11 @@ func decodeEvent(raw json.RawMessage, project string) (domain.Event, error) {
 	if err != nil {
 		return domain.Event{}, fmt.Errorf("import events: event %q has a bad value", r.ID)
 	}
+	// seq is this instance's internal ordering key, not part of the event's
+	// identity (project, source, id): a fresh one avoids a clash with the same
+	// event already imported into another project here.
 	ev := domain.Event{
-		Seq: r.Seq, ID: r.ID, Source: r.Source, SpecVersion: r.Spec, Type: r.Type, Subject: r.Subject,
+		Seq: idgen.NewULID(), ID: r.ID, Source: r.Source, SpecVersion: r.Spec, Type: r.Type, Subject: r.Subject,
 		Time: r.EventTime, ReceivedAt: r.ReceivedAt, ProjectID: project,
 		Data: domain.EventData{Value: v, Properties: nonNull(r.Properties)},
 	}
@@ -290,6 +295,16 @@ func verify(ctx context.Context, tx pgx.Tx, project string, b *Bundle, rep Repor
 		}
 	}
 	checks = append(checks, Check{Name: "every record is accounted for", OK: complete, Detail: detail})
+
+	// 1b. Nothing the bundle holds already belongs to ANOTHER project of this
+	// instance. Subscription, invoice, budget and credit note ids are unique across
+	// an instance, so such a record was not imported: counting it as "already
+	// there" would hide that.
+	clash, err := crossProjectClashes(ctx, tx, project, b)
+	if err != nil {
+		return nil, err
+	}
+	checks = append(checks, Check{Name: "no record belongs to another project", OK: len(clash) == 0, Detail: strings.Join(clash, "; ")})
 
 	// 2. Subscriptions point at plan versions that exist (they pin versions).
 	var missing int
@@ -353,4 +368,48 @@ func ifNonZero(n int, format string) string {
 		return ""
 	}
 	return fmt.Sprintf(format, n)
+}
+
+// clashTables are the tables with a project column and a single-column key that is unique across the
+// whole instance (generated ids). Metric keys, plan ids and customer ids are unique per project, so
+// they cannot clash. column names that key's JSON field.
+var clashTables = []struct{ kind, table, column string }{
+	{KindSubscription, "subscriptions", "id"},
+	{KindInvoice, "invoices", "id"},
+	{KindBudget, "budgets", "id"},
+	{KindCreditNote, "credit_notes", "id"},
+}
+
+// crossProjectClashes lists the kinds that have records in the bundle whose key
+// already exists under a different project.
+func crossProjectClashes(ctx context.Context, tx pgx.Tx, project string, b *Bundle) ([]string, error) {
+	var out []string
+	for _, t := range clashTables {
+		var keys []string
+		for _, r := range b.Records {
+			if r.Kind != t.kind {
+				continue
+			}
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal(r.Data, &m); err != nil {
+				return nil, err
+			}
+			var k string
+			if err := json.Unmarshal(m[t.column], &k); err == nil && k != "" {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		var n int
+		q := fmt.Sprintf(`SELECT count(*) FROM %s WHERE %s = ANY($1) AND project_id <> $2`, t.table, t.column)
+		if err := tx.QueryRow(ctx, q, keys, project).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n > 0 {
+			out = append(out, fmt.Sprintf("%d %s already exist in another project of this instance", n, t.table))
+		}
+	}
+	return out, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/abaxus/abaxus-api/internal/projectctx"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/aggregation"
@@ -46,8 +47,8 @@ func Compute(ctx context.Context, db *pgxpool.Pool, req domain.CalculateRequest)
 	var sub domain.Subscription
 	err = db.QueryRow(ctx,
 		`SELECT id, customer_id, plan_id, plan_version, start_date, end_date, overrides, billing_anchor, status
-		 FROM subscriptions WHERE id = $1`,
-		req.SubscriptionID,
+		 FROM subscriptions WHERE id = $1 AND ($2 = '' OR project_id = $2)`,
+		req.SubscriptionID, projectctx.From(ctx),
 	).Scan(&sub.ID, &sub.CustomerID, &sub.PlanID, &sub.PlanVersion, &sub.StartDate, &sub.EndDate,
 		&sub.Overrides, &sub.BillingAnchor, &sub.Status)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -64,8 +65,8 @@ func Compute(ctx context.Context, db *pgxpool.Pool, req domain.CalculateRequest)
 	var planDef json.RawMessage
 	var planCurrency string
 	err = db.QueryRow(ctx,
-		`SELECT definition, currency FROM price_plans WHERE id = $1 AND version = $2`,
-		sub.PlanID, sub.PlanVersion,
+		`SELECT definition, currency FROM price_plans WHERE id = $1 AND version = $2 AND ($3 = '' OR project_id = $3)`,
+		sub.PlanID, sub.PlanVersion, projectctx.From(ctx),
 	).Scan(&planDef, &planCurrency)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errors.New("plan version not found")
@@ -97,7 +98,7 @@ func Compute(ctx context.Context, db *pgxpool.Pool, req domain.CalculateRequest)
 		if charge.Model != "flat_fee" {
 			var aggType string
 			_ = db.QueryRow(ctx,
-				`SELECT aggregation_type FROM metrics WHERE key = $1`, charge.MetricKey,
+				`SELECT aggregation_type FROM metrics WHERE key = $1 AND ($2 = '' OR project_id = $2)`, charge.MetricKey, projectctx.From(ctx),
 			).Scan(&aggType)
 			if aggType == "" {
 				aggType = string(aggregation.Sum)

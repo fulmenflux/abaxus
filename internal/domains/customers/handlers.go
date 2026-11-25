@@ -44,7 +44,7 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	if err != nil {
 		return writeServiceError(c, err, h.log)
 	}
-	h.audit.Log("customer.created", "customer", detail.ID, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "customer.created", "customer", detail.ID, map[string]any{
 		"name":     input.Name,
 		"provider": input.BillingProvider,
 	})
@@ -99,12 +99,12 @@ func (h *Handler) Update(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "customer not found", "id")
 	}
 	if patch.Status != nil && *patch.Status != prevStatus {
-		h.audit.Log("customer.status_changed", "customer", id, map[string]any{
+		h.audit.LogCtx(c.UserContext(), "customer.status_changed", "customer", id, map[string]any{
 			"from": prevStatus,
 			"to":   *patch.Status,
 		})
 	} else {
-		h.audit.Log("customer.updated", "customer", id, nil)
+		h.audit.LogCtx(c.UserContext(), "customer.updated", "customer", id, nil)
 	}
 	return apperr.WriteJSON(c, fiber.StatusOK, detail)
 }
@@ -120,7 +120,7 @@ func (h *Handler) Delete(c *fiber.Ctx) error {
 	if !found {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "customer not found", "id")
 	}
-	h.audit.Log("customer.deleted", "customer", id, nil)
+	h.audit.LogCtx(c.UserContext(), "customer.deleted", "customer", id, nil)
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
@@ -135,7 +135,7 @@ func (h *Handler) UpsertPaymentMethod(c *fiber.Ctx) error {
 	if err != nil {
 		return writeServiceError(c, err, h.log)
 	}
-	h.audit.Log("customer.payment_method_replaced", "customer", id, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "customer.payment_method_replaced", "customer", id, map[string]any{
 		"provider": pm.Provider,
 		"type":     pm.Type,
 	})
@@ -185,7 +185,7 @@ func (h *Handler) UploadLogo(c *fiber.Ctx) error {
 	if err != nil {
 		return writeServiceError(c, err, h.log)
 	}
-	h.audit.Log("customer.logo_uploaded", "customer", id, nil)
+	h.audit.LogCtx(c.UserContext(), "customer.logo_uploaded", "customer", id, nil)
 	return apperr.WriteJSON(c, fiber.StatusOK, domain.CustomerLogoResponse{LogoURL: logoURL})
 }
 
@@ -200,7 +200,7 @@ func (h *Handler) DeleteLogo(c *fiber.Ctx) error {
 	if !found {
 		return apperr.WriteError(c, fiber.StatusNotFound, "NOT_FOUND", "no logo found for this customer", "id")
 	}
-	h.audit.Log("customer.logo_deleted", "customer", id, nil)
+	h.audit.LogCtx(c.UserContext(), "customer.logo_deleted", "customer", id, nil)
 	return c.SendStatus(fiber.StatusNoContent)
 }
 
@@ -250,7 +250,7 @@ func (h *Handler) AdyenSessionComplete(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error(), "")
 	}
 
-	h.audit.Log("customer.payment_method_replaced", "customer", id, map[string]any{
+	h.audit.LogCtx(c.UserContext(), "customer.payment_method_replaced", "customer", id, map[string]any{
 		"provider": "adyen",
 		"type":     "card",
 	})
