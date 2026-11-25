@@ -112,7 +112,7 @@ Read these before relying on the guarantee.
 - `billing_events_deduped_total` counts duplicates answered.
 - `billing_queue_depth` (queued mode and draining).
 - Logs at **error** level: dead messages, aggregate update failures in the legacy path, undecodable payloads. Alert on these.
-- `ingest_anomalies` (conflicts) and `quarantined_events` are queryable tables.
+- `GET /v1/ingest/status`, `/v1/ingest/anomalies` and `/v1/ingest/quarantine` report counts, conflicts and quarantined events. The UI's Ingestion page reads them. Queue counts are instance-wide.
 - Alert on: any `dead` message, a rising conflict count, queue depth that does not drain, 5xx on `/v1/events`.
 
 ## 8. Security and data
