@@ -21,6 +21,7 @@ security:
   - bearerAuth: []
 
 tags:
+  - name: Platform
   - name: Events
   - name: Metrics
   - name: Usage
@@ -384,6 +385,302 @@ paths:
                         items: { $ref: "#/components/schemas/WebhookDelivery" }
 
   # ── Audit logs (ADR-004) ────────────────────────────────────────────────────
+  /v1/ingest/status:
+    get:
+      tags: [Events]
+      summary: Ingestion health
+      description: >
+        Counts of stored events, quarantined events and idempotency conflicts in a
+        time window, plus the state of the event queue. Queue numbers are
+        instance-wide; the rest are scoped to the project.
+      parameters:
+        - name: hours
+          in: query
+          schema: { type: integer, default: 24, minimum: 1, maximum: 2160 }
+      responses:
+        "200":
+          description: Ingestion health
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  window: { type: string, example: 24h }
+                  events: { type: integer }
+                  quarantined: { type: integer }
+                  conflicts: { type: integer }
+                  last_event_at: { type: string, format: date-time }
+                  quarantine_reasons:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        reason: { type: string }
+                        count: { type: integer }
+                  queue:
+                    type: object
+                    properties:
+                      pending: { type: integer }
+                      failed: { type: integer }
+                      dead: { type: integer }
+                      oldest_pending_seconds: { type: integer }
+  /v1/ingest/anomalies:
+    get:
+      tags: [Events]
+      summary: List idempotency conflicts
+      description: Events whose id was reused with different content. The original event was kept.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 200 }
+      responses:
+        "200":
+          description: Conflicts, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        source: { type: string }
+                        event_id: { type: string }
+                        kind: { type: string, example: payload_conflict }
+                        detected_at: { type: string, format: date-time }
+                        payload: { type: object, description: The rejected event, verbatim. }
+  /v1/ingest/quarantine:
+    get:
+      tags: [Events]
+      summary: List quarantined events
+      description: Events held back by a late-event rule or the idempotency horizon. They are not counted.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, maximum: 200 }
+      responses:
+        "200":
+          description: Quarantined events, newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        seq: { type: string }
+                        id: { type: string }
+                        source: { type: string }
+                        type: { type: string }
+                        subject: { type: string }
+                        value: { type: string }
+                        time: { type: string, format: date-time }
+                        reason: { type: string }
+                        quarantined_at: { type: string, format: date-time }
+  /v1/manifest/apply:
+    post:
+      tags: [Platform]
+      summary: Apply a project manifest
+      description: >
+        Create or update metrics and price plans from a YAML or JSON manifest (apiVersion abaxus/v1). Use dry_run=true to see the plan. Answers 422 with the same report when a resource is invalid or in conflict; nothing is applied then. Plans are versioned, never edited.
+      requestBody:
+        content:
+          application/yaml:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/manifest:
+    get:
+      tags: [Platform]
+      summary: Export the project as a manifest
+      description: >
+        The project metrics and latest price plans as YAML (or JSON with Accept: application/json).
+      responses:
+        "200":
+          description: Success
+  /v1/connectors/sql:
+    post:
+      tags: [Platform]
+      summary: Add a SQL source
+      description: >
+        Poll a table in your own PostgreSQL. The connection string is stored encrypted. The query runs once to check it. Rows after the last one read become events whose id is the row id.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/connectors/sql:
+    get:
+      tags: [Platform]
+      summary: List SQL sources
+      description: >
+        Sources with their position and last run. The connection string is never returned.
+      responses:
+        "200":
+          description: Success
+  /v1/connectors/sql/{id}/run:
+    post:
+      tags: [Platform]
+      summary: Poll a SQL source now
+      description: >
+        Reads one batch, ingests it and moves the position.
+      responses:
+        "200":
+          description: Success
+  /v1/events/lines:
+    post:
+      tags: [Platform]
+      summary: Ingest JSON lines
+      description: >
+        One JSON record per line (or a JSON array). The mapping comes from the query string: id, subject, type or type_name, value, time, source, subscription, properties. Used by Fluent Bit and Fluentd.
+      requestBody:
+        content:
+          application/x-ndjson:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/otlp/v1/metrics:
+    post:
+      tags: [Platform]
+      summary: Ingest OTLP metrics (JSON)
+      description: >
+        OTLP/HTTP with JSON encoding. Delta sums and gauges become events; cumulative sums are refused; histograms are skipped. customer_id and subscription_id attributes name the customer and subscription.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/budgets:
+    post:
+      tags: [Platform]
+      summary: Set a budget
+      description: >
+        Monthly usage budget for a customer and metric, with alert thresholds and an optional hard cap.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/budgets:
+    get:
+      tags: [Platform]
+      summary: List budgets with this month usage
+      description: >
+        Each budget with usage, percent and state (ok, warning, exceeded).
+      responses:
+        "200":
+          description: Success
+  /v1/budgets/forecast:
+    get:
+      tags: [Platform]
+      summary: Forecast month-end usage
+      description: >
+        Linear projection from the pace so far. Sum and count metrics only.
+      responses:
+        "200":
+          description: Success
+  /v1/wallets/{customer_id}:
+    get:
+      tags: [Platform]
+      summary: Prepaid wallet
+      description: >
+        Balance and latest ledger entries.
+      responses:
+        "200":
+          description: Success
+  /v1/wallets/{customer_id}/grant:
+    post:
+      tags: [Platform]
+      summary: Add prepaid credit
+      description: >
+        Idempotent per reference.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/wallets/{customer_id}/debit:
+    post:
+      tags: [Platform]
+      summary: Use prepaid credit
+      description: >
+        Answers 402 INSUFFICIENT_BALANCE when the balance is smaller. Concurrent debits cannot overspend.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/decisions/check:
+    post:
+      tags: [Platform]
+      summary: May this customer use more now?
+      description: >
+        Looks at hard budget caps and the prepaid balance. The server does not block ingest on it; callers ask first.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
+  /v1/invoice-templates:
+    get:
+      tags: [Platform]
+      summary: List invoice formats
+      description: >
+        Available and planned formats.
+      responses:
+        "200":
+          description: Success
+  /v1/invoices/{id}/render:
+    get:
+      tags: [Platform]
+      summary: Render an invoice in a format
+      description: >
+        template = ubl-peppol-bis3, xrechnung-ubl or html. Answers 422 INVOICE_INCOMPLETE listing exactly what is missing.
+      responses:
+        "200":
+          description: Success
+  /v1/export:
+    get:
+      tags: [Platform]
+      summary: Export the project as a bundle
+      description: >
+        NDJSON with a checksum footer. Import with abaxus-cli import.
+      responses:
+        "200":
+          description: Success
+  /v1/mcp:
+    post:
+      tags: [Platform]
+      summary: Model Context Protocol endpoint
+      description: >
+        JSON-RPC 2.0 over HTTP. Tools: export_manifest, apply_manifest, ingest_event, ingestion_status, set_budget, get_forecast, check_decision, list_invoice_formats.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: string }
+      responses:
+        "200":
+          description: Success
   /v1/audit-logs:
     get:
       tags: [AuditLogs]
