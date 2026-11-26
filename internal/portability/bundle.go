@@ -75,13 +75,6 @@ type Writer struct {
 	counts map[string]int
 }
 
-type hashWriter struct {
-	h interface {
-		Write([]byte) (int, error)
-		Sum([]byte) []byte
-	}
-}
-
 // NewWriter starts a bundle: it writes the header.
 func NewWriter(w io.Writer, sourceProject string, now time.Time) (*Writer, error) {
 	bw := &Writer{w: w, hash: sha256.New(), counts: map[string]int{}}

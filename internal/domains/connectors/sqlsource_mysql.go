@@ -50,7 +50,7 @@ func fetchMySQL(ctx context.Context, dsn, userQuery, cursorColumn string, cursor
 		return nil, err
 	}
 	db := sql.OpenDB(connector)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -72,7 +72,7 @@ func fetchMySQL(ctx context.Context, dsn, userQuery, cursorColumn string, cursor
 	if err != nil {
 		return nil, fmt.Errorf("query: %w", err)
 	}
-	defer rs.Close()
+	defer func() { _ = rs.Close() }()
 	cols, err := rs.Columns()
 	if err != nil {
 		return nil, err
