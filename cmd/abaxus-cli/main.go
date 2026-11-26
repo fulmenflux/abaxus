@@ -96,7 +96,7 @@ func apiDo(method, path string, body io.Reader, contentType string) (int, []byte
 	if err != nil {
 		return 0, nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	out, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, out, err
 }
@@ -113,7 +113,7 @@ func apply(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	path := "/v1/manifest/apply"
 	if *dry {
 		path += "?dry_run=true"
@@ -202,7 +202,7 @@ func export(args []string) error {
 		if err != nil {
 			return err
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		w = f
 	}
 	counts, err := portability.Export(ctx, db, *project, w)
@@ -226,7 +226,7 @@ func importBundle(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, err := portability.Read(f)
 	if err != nil {
 		return err

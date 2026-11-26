@@ -44,7 +44,7 @@ func (c *Client) Post(ctx context.Context, path string, body []byte) (int, time.
 	if err != nil {
 		return 0, time.Since(start), err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode, time.Since(start), nil
 }
