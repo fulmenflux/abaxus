@@ -1,0 +1,18 @@
+{
+  "Rows": 40000000,
+  "Workers": 8,
+  "Batch": 100000,
+  "Hosts": 1,
+  "Async": false,
+  "Seconds": 25.664177422,
+  "RowsPerSec": 1558592.7163093472,
+  "BytesPerRowWire": 186.40520405,
+  "Errors": 0,
+  "BatchLatencyMs": {
+    "max": 646,
+    "p50": 457,
+    "p95": 578,
+    "p99": 627
+  },
+  "PartsAtEnd": "52"
+}

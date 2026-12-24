@@ -7,6 +7,7 @@ package test
 // Every test runs twice, against both ingest strategies:
 //   - "direct": events are stored and counted inside the request (group commit)
 //   - "queued": events are queued and counted by the worker
+//   - "log": events go to a Redpanda log; the dedup stage and the sink count them
 
 import (
 	"bytes"
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,7 +128,8 @@ func startIngestStacks(t *testing.T) map[string]*ingestStack {
 	t.Cleanup(admin.Close)
 
 	stacks := map[string]*ingestStack{}
-	for _, mode := range []string{config.IngestModeDirect, config.IngestModeQueued} {
+	var brokers string // started on first use: only the log stack needs it
+	for _, mode := range []string{config.IngestModeDirect, config.IngestModeQueued, config.IngestModeLog} {
 		dbName := "ingest_" + mode
 		_, err := admin.Exec(ctx, "CREATE DATABASE "+dbName)
 		require.NoError(t, err)
@@ -161,6 +164,12 @@ func startIngestStacks(t *testing.T) map[string]*ingestStack {
 		app := &container.App{
 			Cfg: cfg, DB: pool, Metrics: getMetrics(), Audit: auditWriter, Log: zerolog.Nop(),
 			Queue: queue.NewPostgres(pool), EventStore: store,
+		}
+		if mode == config.IngestModeLog {
+			if brokers == "" {
+				brokers = startRedpanda(t, ctx)
+			}
+			startLogPipeline(t, ctx, app, pool, store, brokers)
 		}
 		worker := pgq.New(app)
 		go worker.Start(ctx, "ingest-test-worker")
@@ -268,8 +277,8 @@ func TestIngestGuarantees(t *testing.T) {
 				_, agg, value := st.totals(t, customer)
 				assert.Equal(t, 1, agg)
 				assert.True(t, value.Equal(decimal.NewFromInt(5)), "original value kept, got %s", value)
-				if mode == config.IngestModeQueued {
-					// The conflict is recorded when the worker sees the queued copy.
+				if mode != config.IngestModeDirect {
+					// The conflict is recorded when the worker or the dedup stage sees the copy.
 					eventually(t, 20*time.Second, "anomaly recorded", func() bool {
 						return st.count(t, `SELECT count(*) FROM ingest_anomalies WHERE event_id = $1`, id) >= 1
 					})
@@ -408,6 +417,48 @@ func TestWriteBatchIsAtomic(t *testing.T) {
 		assert.Equal(t, 1, events)
 		assert.Equal(t, 1, agg)
 	})
+}
+
+// TestKeyTableIsSoleArbiter proves ADR-020: events has no unique key, so the
+// idempotency key claim alone must keep one event per identity, including when
+// copies carry different timestamps (which the old (project, source, id,
+// event_time) key could not have caught).
+func TestKeyTableIsSoleArbiter(t *testing.T) {
+	st := startIngestStacks(t)[config.IngestModeDirect]
+	ctx := context.Background()
+	bw := st.store.(eventstore.BatchWriter)
+
+	const copies = 300
+	var wg sync.WaitGroup
+	var inserted, failed atomic.Int64
+	for i := 0; i < copies; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			e := newDomainEvent("arbiter-1", "arbiter-cust", 1)
+			e.Time = e.Time.Add(time.Duration(i) * time.Second) // same identity, different timestamps
+			tx, err := st.db.Begin(ctx)
+			if err != nil {
+				failed.Add(1)
+				return
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			res, err := bw.WriteBatch(ctx, tx, []domainEvent{e}, eventstore.WriteLive)
+			if err != nil || tx.Commit(ctx) != nil {
+				failed.Add(1)
+				return
+			}
+			inserted.Add(int64(res.Inserted))
+		}(i)
+	}
+	wg.Wait()
+
+	assert.Zero(t, failed.Load())
+	assert.EqualValues(t, 1, inserted.Load(), "exactly one copy may win the key")
+	events, agg, value := st.totals(t, "arbiter-cust")
+	assert.Equal(t, 1, events)
+	assert.Equal(t, 1, agg)
+	assert.True(t, value.Equal(decimal.NewFromInt(1)), "usage must be 1, got %s", value)
 }
 
 // TestWorkerIsolatesPoisonMessages: a message that can never be processed must

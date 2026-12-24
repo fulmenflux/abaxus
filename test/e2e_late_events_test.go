@@ -281,7 +281,7 @@ func (s *E2ESuite) TestUsageVerify() {
 			"id":      fmt.Sprintf("verify-evt-%d", i),
 			"type":    "verify_metric",
 			"subject": customerID,
-			"time":    periodStart.AddDate(0, 0, i%27).Format(time.RFC3339),
+			"time":    periodStart.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
 			"data":    map[string]any{"value": "1"},
 		})
 	}

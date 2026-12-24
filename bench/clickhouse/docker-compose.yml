@@ -1,0 +1,49 @@
+# ClickHouse as the event store: measurement experiment (decision 6b of
+# knowledge/05.performance-plan.md). No production code uses this stack.
+#
+#   CH_CPUS=8 docker compose -f bench/clickhouse/docker-compose.yml up -d --wait
+#   (cd bench/clickhouse && go run . insert ...)     # see README.md
+#
+# Data lives on a named volume (real disk, real fsync), unlike the PostgreSQL
+# bench which uses tmpfs. CH_CPUSET pins the container away from the generator.
+
+name: abaxus-ch
+
+services:
+  ch1: &ch
+    image: clickhouse/clickhouse-server:25.8
+    cpus: ${CH_CPUS:-8}
+    cpuset: ${CH_CPUSET:-0-15}
+    mem_limit: ${CH_MEM:-24g}
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    environment:
+      CLICKHOUSE_DB: abaxus
+      CLICKHOUSE_USER: bench
+      CLICKHOUSE_PASSWORD: bench
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports: ["18123:8123"]
+    volumes: [ch1:/var/lib/clickhouse]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping | grep -q Ok"]
+      interval: 2s
+      retries: 30
+  # Two more independent nodes, started with --profile shards, for the
+  # "three shards, each owning a slice of the partitions" measurement.
+  ch2:
+    <<: *ch
+    profiles: ["shards"]
+    cpuset: ${CH_CPUSET2:-16-23}
+    ports: ["18124:8123"]
+    volumes: [ch2:/var/lib/clickhouse]
+  ch3:
+    <<: *ch
+    profiles: ["shards"]
+    cpuset: ${CH_CPUSET3:-8-15}
+    ports: ["18125:8123"]
+    volumes: [ch3:/var/lib/clickhouse]
+
+volumes:
+  ch1:
+  ch2:
+  ch3:

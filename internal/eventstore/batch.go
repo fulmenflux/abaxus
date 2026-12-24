@@ -2,6 +2,8 @@ package eventstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -94,6 +96,45 @@ func KeyHash(source, id string) string {
 	return idgen.HashKey(source + "\x1f" + id)
 }
 
+// IdentityKey is the 16-byte identity of an event inside a project: what the
+// idempotency key table stores and what the log pipeline partitions by.
+func IdentityKey(source, id string) []byte { return keyBytes(source, id) }
+
+// keyBytes is the stored form of KeyHash: the first 16 bytes of the same
+// SHA-256 (128 bits; the chance of two identities colliding among 10^13 keys is
+// about 10^-13, and a collision with different content is still reported as a
+// conflict). Half the size of the hex text, so the key index is a quarter of
+// what it was (ADR-020).
+func keyBytes(source, id string) []byte {
+	h := sha256.Sum256([]byte(source + "\x1f" + id))
+	return h[:16]
+}
+
+// storedKey maps a KeyHash string to its stored form. A string that is not the
+// hex of a SHA-256 (only tests and foreign callers pass those) is hashed.
+func storedKey(keyHash string) []byte {
+	if len(keyHash) == 64 {
+		if b, err := hex.DecodeString(keyHash); err == nil {
+			return b[:16]
+		}
+	}
+	h := sha256.Sum256([]byte(keyHash))
+	return h[:16]
+}
+
+// hashBytes decodes a stored hex payload hash. Empty or malformed input gives
+// nil (the key predates payload hashing).
+func hashBytes(hexHash string) []byte {
+	if hexHash == "" {
+		return nil
+	}
+	b, err := hex.DecodeString(hexHash)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
 // PeriodStart is the first instant of the billing month an event aggregates
 // into. The route_to_next_period late-event policy overrides it without
 // touching the event's own time.
@@ -123,19 +164,19 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 	//    already exists (or repeats an earlier row of this same batch).
 	n := len(evts)
 	projects := make([]string, n)
-	hashes := make([]string, n)
+	hashes := make([][]byte, n)
 	eventIDs := make([]string, n)
-	payloadHashes := make([]string, n)
+	payloadHashes := make([][]byte, n)
 	times := make([]time.Time, n)
 	for i, e := range evts {
-		projects[i], hashes[i], eventIDs[i] = e.ProjectID, KeyHash(e.Source, e.ID), e.ID
-		payloadHashes[i], times[i] = e.PayloadHash, e.Time
+		projects[i], hashes[i], eventIDs[i] = e.ProjectID, keyBytes(e.Source, e.ID), e.ID
+		payloadHashes[i], times[i] = hashBytes(e.PayloadHash), e.Time
 	}
 
 	claimed := make(map[string]bool, n) // project + "\x00" + hash
 	rows, err := tx.Query(ctx,
 		`INSERT INTO idempotency_keys (project_id, key_hash, event_id, payload_hash, event_time)
-		 SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::timestamptz[]) AS t(p, h, e, ph, et)
+		 SELECT * FROM unnest($1::text[], $2::bytea[], $3::text[], $4::bytea[], $5::timestamptz[]) AS t(p, h, e, ph, et)
 		 ORDER BY p, h
 		 ON CONFLICT (project_id, key_hash) DO NOTHING
 		 RETURNING project_id, key_hash`,
@@ -144,12 +185,13 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 		return res, fmt.Errorf("claim idempotency keys: %w", err)
 	}
 	for rows.Next() {
-		var p, h string
+		var p string
+		var h []byte
 		if err := rows.Scan(&p, &h); err != nil {
 			rows.Close()
 			return res, fmt.Errorf("scan claimed key: %w", err)
 		}
-		claimed[p+"\x00"+h] = true
+		claimed[p+"\x00"+string(h)] = true
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -161,7 +203,7 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 	won := make(map[string]bool, len(claimed))
 	var lost []int // indexes of events that did not win their key
 	for i, e := range evts {
-		k := e.ProjectID + "\x00" + hashes[i]
+		k := e.ProjectID + "\x00" + string(hashes[i])
 		if claimed[k] && !won[k] {
 			won[k] = true
 			fresh = append(fresh, e)
@@ -175,26 +217,27 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 	//    carry different content.
 	if len(lost) > 0 {
 		lp := make([]string, len(lost))
-		lh := make([]string, len(lost))
+		lh := make([][]byte, len(lost))
 		for j, i := range lost {
 			lp[j], lh[j] = projects[i], hashes[i]
 		}
 		existing := make(map[string]string, len(lost))
 		erows, err := tx.Query(ctx,
-			`SELECT k.project_id, k.key_hash, COALESCE(k.payload_hash, '')
+			`SELECT k.project_id, k.key_hash, k.payload_hash
 			 FROM idempotency_keys k
-			 JOIN unnest($1::text[], $2::text[]) AS q(project_id, key_hash)
+			 JOIN unnest($1::text[], $2::bytea[]) AS q(project_id, key_hash)
 			   ON k.project_id = q.project_id AND k.key_hash = q.key_hash`, lp, lh)
 		if err != nil {
 			return res, fmt.Errorf("read existing keys: %w", err)
 		}
 		for erows.Next() {
-			var p, h, ph string
+			var p string
+			var h, ph []byte
 			if err := erows.Scan(&p, &h, &ph); err != nil {
 				erows.Close()
 				return res, fmt.Errorf("scan existing key: %w", err)
 			}
-			existing[p+"\x00"+h] = ph
+			existing[p+"\x00"+string(h)] = hex.EncodeToString(ph)
 		}
 		erows.Close()
 		if err := erows.Err(); err != nil {
@@ -202,7 +245,7 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 		}
 		for _, i := range lost {
 			e := evts[i]
-			ph, ok := existing[e.ProjectID+"\x00"+hashes[i]]
+			ph, ok := existing[e.ProjectID+"\x00"+string(hashes[i])]
 			// An empty stored hash means the key predates payload hashing: treat as a repeat.
 			if ok && ph != "" && e.PayloadHash != "" && ph != e.PayloadHash {
 				res.Conflicts = append(res.Conflicts, Conflict{
@@ -266,8 +309,7 @@ func insertEvents(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode Writ
 		SELECT seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at,
 		       NULLIF(properties, '')::jsonb, project_id
 		FROM input
-		ON CONFLICT (project_id, source, id, event_time) DO NOTHING
-		RETURNING seq
+		RETURNING 1
 	)`
 	args := []any{seq, id, source, spec, typ, subject, subID, value, evTime, recv, props, project, period}
 
@@ -278,7 +320,7 @@ func insertEvents(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode Writ
 			INSERT INTO usage_aggregates (customer_id, metric_key, period_start, period_end, agg_value, event_count, updated_at, project_id)
 			SELECT i.subject, i.type, i.period_start, i.period_start + interval '1 month',
 			       sum(i.value), count(*), now(), min(i.project_id)
-			FROM input i JOIN ins ON ins.seq = i.seq
+			FROM input i
 			GROUP BY i.subject, i.type, i.period_start
 			ORDER BY i.subject, i.type, i.period_start
 			ON CONFLICT (project_id, customer_id, metric_key, period_start) DO UPDATE
@@ -294,7 +336,7 @@ func insertEvents(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode Writ
 	case WriteBackfill:
 		err := tx.QueryRow(ctx, input+`, inv AS (
 			DELETE FROM usage_aggregates ua
-			USING (SELECT DISTINCT i.project_id, i.subject, i.type, i.period_start FROM input i JOIN ins ON ins.seq = i.seq) d
+			USING (SELECT DISTINCT i.project_id, i.subject, i.type, i.period_start FROM input i) d
 			WHERE ua.project_id = d.project_id AND ua.customer_id = d.subject AND ua.metric_key = d.type AND ua.period_start = d.period_start
 			RETURNING 1
 		)
@@ -361,29 +403,30 @@ func lookupKeys(ctx context.Context, q interface {
 		return out, nil
 	}
 	projects := make([]string, len(refs))
-	hashes := make([]string, len(refs))
+	hashes := make([][]byte, len(refs))
 	byKey := make(map[string]KeyRef, len(refs))
 	for i, r := range refs {
-		h := KeyHash(r.Source, r.ID)
+		h := keyBytes(r.Source, r.ID)
 		projects[i], hashes[i] = r.ProjectID, h
-		byKey[r.ProjectID+"\x00"+h] = r
+		byKey[r.ProjectID+"\x00"+string(h)] = r
 	}
 	rows, err := q.Query(ctx,
-		`SELECT k.project_id, k.key_hash, k.event_id, COALESCE(k.payload_hash, '')
+		`SELECT k.project_id, k.key_hash, k.event_id, k.payload_hash
 		 FROM idempotency_keys k
-		 JOIN unnest($1::text[], $2::text[]) AS q(project_id, key_hash)
+		 JOIN unnest($1::text[], $2::bytea[]) AS q(project_id, key_hash)
 		   ON k.project_id = q.project_id AND k.key_hash = q.key_hash`, projects, hashes)
 	if err != nil {
 		return nil, fmt.Errorf("lookup keys: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var p, h, eid, ph string
+		var p, eid string
+		var h, ph []byte
 		if err := rows.Scan(&p, &h, &eid, &ph); err != nil {
 			return nil, fmt.Errorf("scan key: %w", err)
 		}
-		if ref, ok := byKey[p+"\x00"+h]; ok {
-			out[ref] = KeyInfo{EventID: eid, PayloadHash: ph}
+		if ref, ok := byKey[p+"\x00"+string(h)]; ok {
+			out[ref] = KeyInfo{EventID: eid, PayloadHash: hex.EncodeToString(ph)}
 		}
 	}
 	return out, rows.Err()
@@ -397,4 +440,41 @@ func (s *PostgresStore) LookupKeys(ctx context.Context, refs []KeyRef) (map[KeyR
 // LookupKeys implements KeyLookup.
 func (s *TimescaleStore) LookupKeys(ctx context.Context, refs []KeyRef) (map[KeyRef]KeyInfo, error) {
 	return lookupKeys(ctx, s.db, refs)
+}
+
+// ingestOne is the single-event path used by queues and callers that cannot
+// join a batch transaction. Because events carries no unique key (ADR-020), it
+// claims the idempotency key first and stores the event only if it won, in one
+// transaction. It returns false for a repeat. The aggregate is the caller's
+// concern (UpsertAggregate), as before.
+func ingestOne(ctx context.Context, db interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}, evt domain.Event) (bool, error) {
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO idempotency_keys (project_id, key_hash, event_id, payload_hash, event_time)
+		 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (project_id, key_hash) DO NOTHING`,
+		evt.ProjectID, keyBytes(evt.Source, evt.ID), evt.ID, hashBytes(evt.PayloadHash), evt.Time)
+	if err != nil {
+		return false, fmt.Errorf("claim idempotency key: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO events
+		 (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at, properties, project_id)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+		evt.Seq, evt.ID, evt.Source, evt.SpecVersion, evt.Type, evt.Subject,
+		evt.Data.SubscriptionID, evt.Data.Value, evt.Time, evt.ReceivedAt, evt.Data.Properties, evt.ProjectID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }

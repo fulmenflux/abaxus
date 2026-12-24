@@ -68,8 +68,21 @@ events:
   #           and conflicts are answered definitively
   #   queued  publish to the queue; the worker counts them (Kafka transport or
   #           ClickHouse store)
+  #   log     write to a Kafka-compatible log (Redpanda) and acknowledge when it
+  #           is durable there; dedup and sink roles count it. See docs/pipeline.md.
   # Env: INGEST_MODE
   ingest_mode: auto
+
+  # Log pipeline (tier M). Off unless brokers are set. See docs/pipeline.md.
+  # Env: PIPELINE_BROKERS, PIPELINE_ROLES (gateway,dedup,sink), PIPELINE_PARTITIONS,
+  #      PIPELINE_REPLICATION, PIPELINE_DATA_DIR, PIPELINE_DEDUP_PARTITIONS,
+  #      PIPELINE_SINK_WORKERS, PIPELINE_CACHE_MB, PIPELINE_TOPIC_PREFIX
+  # pipeline:
+  #   brokers: redpanda:9092
+  #   roles: [gateway, dedup, sink]
+  #   partitions: 8        # fixes the number of key shards
+  #   replication: 3
+  #   data_dir: /var/lib/abaxus/keystore
 
   # Parallel group-commit loops in direct mode. Match to the database's cores:
   # 4 was best on a 4-CPU PostgreSQL, 8 and 16 were slower (bench/README.md).

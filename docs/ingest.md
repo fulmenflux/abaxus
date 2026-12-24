@@ -60,7 +60,7 @@ Nothing to configure for the defaults. Keys, in `abaxus.yaml` or as environment 
 
 | YAML | Env | Default | Meaning |
 |---|---|---|---|
-| `events.ingest_mode` | `INGEST_MODE` | `auto` | `auto`, `direct`, `queued` |
+| `events.ingest_mode` | `INGEST_MODE` | `auto` | `auto`, `direct`, `queued`, `log` (see [pipeline.md](pipeline.md)) |
 | `events.ingest_flushers` | `INGEST_FLUSHERS` | `4` | parallel group-commit loops (direct mode) |
 | `events.idempotency_horizon_days` | `IDEMPOTENCY_HORIZON_DAYS` | `400` | how long keys are kept |
 | `events.worker_concurrency` | `WORKER_CONCURRENCY` | `4` | queue consumers |
@@ -128,7 +128,7 @@ Read these before relying on the guarantee.
 - The migration adds `idempotency_keys.payload_hash` and `event_time`, `event_queue.attempts` and `last_error`, and the `ingest_anomalies` table. All are additive and idempotent.
 - **Behaviour change:** the event identity is now `(project, source, id)` with `source` defaulting to `default`. Before, the server used the endpoint name as `source`. Events ingested by the old version keep their stored source (`/ingest/rest` and so on); the same id sent again by the new version has source `default` and is **not** recognised as the old event. If you re-send history through an upgraded instance, de-duplicate it first.
 - `DEDUP_WINDOW_HOURS` is ignored.
-- A `GIN` index on `events.properties` was removed (nothing used it; it cost 12 to 20 percent of ingest). Outcome listings use a partial expression index. The `events` index set is now identical on every install: primary key, the identity key, `(subject, type, event_time)` for exact usage, and the outcome index.
+- A `GIN` index on `events.properties` was removed (nothing used it; it cost 12 to 20 percent of ingest). Outcome listings use a partial expression index. The `events` index set is now identical on every install: primary key, `(subject, type, event_time)` for exact usage, and the outcome index. `events` has no unique key on the event identity: `idempotency_keys` (binary 16-byte key hash, primary key `(project_id, key_hash)`) is the only arbiter of "new", and the key claim and the event insert share one transaction.
 - API: `source` is a new optional field on events; 409 is a new response on `POST /v1/events`; batch items gain `conflict`. See `api/openapi.yaml`.
 
 ## 10. Performance

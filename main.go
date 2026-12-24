@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"flag"
 	"fmt"
+	"net/http"
+	_ "net/http/pprof" // registered on the private PPROF_ADDR listener only
 	"os"
 	"os/signal"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/payments"
 	"github.com/abaxus/abaxus-api/internal/pgdb"
 	"github.com/abaxus/abaxus-api/internal/pgq"
+	"github.com/abaxus/abaxus-api/internal/pipeline"
 	"github.com/abaxus/abaxus-api/internal/queue"
 	"github.com/abaxus/abaxus-api/internal/webhooks"
 	"github.com/rs/zerolog"
@@ -35,6 +38,14 @@ func main() {
 	configText := flag.String("config-text", "", "Inline YAML configuration string (optional; env vars override)")
 	migrateOnly := flag.Bool("migrate-only", false, "Run database migrations and exit, without starting the HTTP server or workers")
 	flag.Parse()
+
+	// Profiling is opt-in and never on the public port: PPROF_ADDR=127.0.0.1:6060.
+	if addr := os.Getenv("PPROF_ADDR"); addr != "" {
+		go func() {
+			srv := &http.Server{Addr: addr, Handler: http.DefaultServeMux, ReadHeaderTimeout: 10 * time.Second}
+			_ = srv.ListenAndServe()
+		}()
+	}
 
 	// ── Config ────────────────────────────────────────────────────────────────
 	cfg, err := config.Load(*configFile, *configText)
@@ -154,8 +165,40 @@ func main() {
 		}
 	}()
 
+	// ── Log-first pipeline (tier M) ───────────────────────────────────────────
+	pc := cfg.Events.Pipeline
+	var (
+		gateway      *pipeline.Gateway
+		dedupStage   *pipeline.Stage
+		pipelineSink *pipeline.Sink
+	)
+	if pc.Brokers != "" && (len(pc.Roles) > 0 || cfg.Events.IngestMode == config.IngestModeLog) {
+		topics, terr := pipeline.EnsureTopics(ctx, pc)
+		if terr != nil {
+			logger.Fatal().Err(terr).Msg("pipeline topics")
+		}
+		if pc.Has(config.RoleGateway) || cfg.Events.IngestMode == config.IngestModeLog {
+			gateway = pipeline.NewGateway(pc, topics)
+			defer func() { _ = gateway.Close() }()
+		}
+		if pc.Has(config.RoleDedup) {
+			if dedupStage, terr = pipeline.NewStage(ctx, pc, topics, logger); terr != nil {
+				logger.Fatal().Err(terr).Msg("dedup stage")
+			}
+		}
+		if pc.Has(config.RoleSink) {
+			bw, ok := evtStore.(eventstore.BatchWriter)
+			if !ok {
+				logger.Fatal().Msg("pipeline sink needs a PostgreSQL or TimescaleDB event store")
+			}
+			pipelineSink = pipeline.NewSink(pool, bw, pc, topics, logger)
+		}
+		logger.Info().Str("brokers", pc.Brokers).Strs("roles", pc.Roles).Msg("log pipeline enabled")
+	}
+
 	// ── App container ─────────────────────────────────────────────────────────
 	app := &container.App{
+		Gateway:          gateway,
 		Cfg:              cfg,
 		DB:               pool,
 		Log:              logger,
@@ -198,6 +241,23 @@ func main() {
 		defer wg.Done()
 		worker.StartCleanup(ctx)
 	}()
+
+	if dedupStage != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := dedupStage.Run(ctx); err != nil {
+				logger.Error().Err(err).Msg("dedup stage stopped")
+			}
+		}()
+	}
+	if pipelineSink != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pipelineSink.Run(ctx)
+		}()
+	}
 
 	wg.Add(1)
 	go func() {
