@@ -1,0 +1,25 @@
+# Failure drills for the log pipeline. Adds a disk-backed key store (a named
+# volume, fsync on every commit) so the dedup stage can be killed and come back
+# with its keys, which tmpfs would not keep across a container restart.
+#
+#   docker compose -f bench/docker-compose.bench.yml -f bench/docker-compose.log.yml \
+#                  -f bench/docker-compose.chaos.yml --profile stages up -d --wait
+#   bench/chaos.sh stages     # or: redpanda | gateway
+
+services:
+  stages:
+    environment:
+      PIPELINE_DATA_DIR: /keystore-disk
+    volumes:
+      - keystore:/keystore-disk
+
+  # A broker restarted on tmpfs forgets everything, which says nothing about
+  # fsync-backed durability. Put its data on a volume so killing it is a fair test.
+  redpanda:
+    tmpfs: !reset []
+    volumes:
+      - redpanda:/var/lib/redpanda/data
+
+volumes:
+  keystore:
+  redpanda:

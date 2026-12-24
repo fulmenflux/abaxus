@@ -38,6 +38,7 @@ func main() {
 		copies      = flag.Int("copies", 5, "times each event is sent (duplicates scenario)")
 		drain       = flag.Duration("drain", 120*time.Second, "max wait for aggregates to catch up")
 		out         = flag.String("out", "", "write the JSON report to this file")
+		retry       = flag.Bool("retry", false, "retry failed requests until acknowledged, like a real producer (failure drills)")
 		reset       = flag.Bool("reset", false, "TRUNCATE the event tables before each scenario (benchmark databases only)")
 	)
 	flag.Parse()
@@ -46,6 +47,7 @@ func main() {
 	defer stop()
 
 	client := bench.NewClient(env("BENCH_API_URL", "http://localhost:8080"), env("BENCH_API_KEY", "master_dev_key_change_me"), *concurrency)
+	client.Retry = *retry
 	readyCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	if err := client.WaitReady(readyCtx); err != nil {
 		fatal(err)

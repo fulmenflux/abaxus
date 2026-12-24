@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (project_id, key_hash)
 );
-CREATE INDEX IF NOT EXISTS idx_idemp_created ON idempotency_keys (created_at);
+CREATE INDEX IF NOT EXISTS idx_idemp_created ON idempotency_keys USING brin (created_at);
 
 -- Core events table — a CloudEvents v1.0 envelope.
 -- seq is a server-generated ULID used purely for internal ordering/cursor
@@ -589,6 +589,54 @@ DROP INDEX IF EXISTS idx_events_properties_gin;
 --            Fewer indexes is faster ingest: dropping idx_events_project alone
 --            raised batch ingest 7-10% in bench/README.md.
 CREATE INDEX IF NOT EXISTS idx_events_subject_type ON events (subject, type, event_time);
+
+-- ADR-020 (knowledge/05): binary keys. key_hash and payload_hash were hex text
+-- (64 and 32 bytes plus headers); they become the first 16 bytes of the same
+-- SHA-256 as bytea. The key index is about a quarter of its former size, and the
+-- created_at index (used only by the retention purge, which scans in arrival
+-- order) becomes a BRIN. One-time rewrite, guarded by the column type, in the
+-- same transaction as the swap, so a restart cannot see half of it.
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns
+               WHERE table_name = 'idempotency_keys' AND column_name = 'key_hash' AND data_type = 'text')
+    THEN
+        CREATE TABLE idempotency_keys_bin (
+            project_id   TEXT        NOT NULL DEFAULT 'proj_default',
+            key_hash     BYTEA       NOT NULL,
+            event_id     TEXT        NOT NULL,
+            created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            payload_hash BYTEA,
+            event_time   TIMESTAMPTZ,
+            PRIMARY KEY (project_id, key_hash)
+        );
+        INSERT INTO idempotency_keys_bin (project_id, key_hash, event_id, created_at, payload_hash, event_time)
+        SELECT project_id, decode(left(key_hash, 32), 'hex'), event_id, created_at,
+               CASE WHEN payload_hash IS NULL OR payload_hash = '' THEN NULL ELSE decode(payload_hash, 'hex') END,
+               event_time
+          FROM idempotency_keys
+         ORDER BY created_at
+        ON CONFLICT DO NOTHING;
+        DROP TABLE idempotency_keys;
+        ALTER TABLE idempotency_keys_bin RENAME TO idempotency_keys;
+        ALTER INDEX idempotency_keys_bin_pkey RENAME TO idempotency_keys_pkey;
+        CREATE INDEX idx_idemp_created ON idempotency_keys USING brin (created_at);
+    END IF;
+END $$;
+
+-- ADR-020 (knowledge/05): events is append-only. The unique key repeated what
+-- idempotency_keys already decides (the key claim and the insert share one
+-- transaction), and its index was a quarter of the insert cost. Proof that
+-- the key table is the sole arbiter: test/ingest_guarantees_test.go.
+DO $$
+DECLARE c RECORD;
+BEGIN
+    FOR c IN SELECT conname FROM pg_constraint
+             WHERE conrelid = 'events'::regclass AND contype = 'u'
+    LOOP
+        EXECUTE format('ALTER TABLE events DROP CONSTRAINT %I', c.conname);
+    END LOOP;
+END $$;
 DROP INDEX IF EXISTS idx_events_project;
 DROP INDEX IF EXISTS idx_events_time;
 DROP INDEX IF EXISTS idx_events_subscription;

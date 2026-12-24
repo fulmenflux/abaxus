@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/abaxus/abaxus-api/internal/aggregation"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,7 +22,7 @@ func NewPostgres(db *pgxpool.Pool) *PostgresStore {
 }
 
 func (s *PostgresStore) Ingest(ctx context.Context, evt domain.Event) (bool, error) {
-	return aggregation.NewSQL(aggregation.Sum, s.db).Ingest(ctx, evt)
+	return ingestOne(ctx, s.db, evt)
 }
 
 func (s *PostgresStore) UpsertAggregate(ctx context.Context, evt domain.Event, periodStart, periodEnd time.Time) error {
@@ -43,7 +42,7 @@ func (s *PostgresStore) UpsertAggregate(ctx context.Context, evt domain.Event, p
 func (s *PostgresStore) CheckIdempotency(ctx context.Context, projectID, keyHash string) (bool, string, error) {
 	var eventID string
 	err := s.db.QueryRow(ctx,
-		`SELECT event_id FROM idempotency_keys WHERE project_id = $1 AND key_hash = $2`, projectID, keyHash,
+		`SELECT event_id FROM idempotency_keys WHERE project_id = $1 AND key_hash = $2`, projectID, storedKey(keyHash),
 	).Scan(&eventID)
 	if err == pgx.ErrNoRows {
 		return false, "", nil
@@ -56,8 +55,8 @@ func (s *PostgresStore) CheckIdempotency(ctx context.Context, projectID, keyHash
 
 func (s *PostgresStore) StoreIdempotencyKey(ctx context.Context, projectID, keyHash, eventID string) error {
 	_, err := s.db.Exec(ctx,
-		`INSERT INTO idempotency_keys (project_id, key_hash, event_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-		projectID, keyHash, eventID,
+		`INSERT INTO idempotency_keys (project_id, key_hash, event_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+		projectID, storedKey(keyHash), eventID,
 	)
 	return err
 }

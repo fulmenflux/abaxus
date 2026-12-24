@@ -50,6 +50,9 @@ const (
 	IngestModeAuto   = "auto"
 	IngestModeDirect = "direct"
 	IngestModeQueued = "queued"
+	// IngestModeLog acknowledges an event once it is durably in the raw-events
+	// log; the dedup and sink stages decide and count it a few ms later.
+	IngestModeLog = "log"
 
 	// DefaultIngestFlushers is the number of parallel group-commit loops.
 	DefaultIngestFlushers = 4
@@ -205,8 +208,57 @@ type SubscriberConfig struct {
 	Kafka   KafkaConfig `yaml:"kafka"`
 }
 
+// Pipeline roles. One binary runs any combination.
+const (
+	RoleGateway = "gateway" // accepts requests, writes the raw-events log (INGEST_MODE=log)
+	RoleDedup   = "dedup"   // owns key-store shards, decides new, duplicate or conflict
+	RoleSink    = "sink"    // writes accepted events and their aggregates to PostgreSQL
+)
+
+// PipelineConfig configures the log-first pipeline (tier M, ADR-019).
+type PipelineConfig struct {
+	// Brokers is a comma-separated list of Kafka-compatible brokers (Redpanda).
+	Brokers string `yaml:"brokers"`
+	// Roles lists the roles this process runs: gateway, dedup, sink.
+	Roles []string `yaml:"roles"`
+	// TopicPrefix prefixes the three topics. Default "abaxus".
+	TopicPrefix string `yaml:"topic_prefix"`
+	// Partitions is the partition count used when topics are created. It
+	// fixes the number of key-store shards, so choose it for the growth you
+	// expect: it cannot be changed without re-keying. Default 8.
+	Partitions int `yaml:"partitions"`
+	// Replication is the replication factor for created topics. Default 1;
+	// production uses 3 with min.insync.replicas=2.
+	Replication int `yaml:"replication"`
+	// DataDir holds the dedup key store. Use local NVMe. Default ./data/keystore.
+	DataDir string `yaml:"data_dir"`
+	// DedupPartitions lists the raw-log partitions this process owns, as
+	// "0-3,6". Empty means all of them. Exactly one process must own each
+	// partition; there is no automatic failover yet (see docs/pipeline.md).
+	DedupPartitions string `yaml:"dedup_partitions"`
+	// SinkWorkers is the number of parallel PostgreSQL writers. Default 4.
+	SinkWorkers int `yaml:"sink_workers"`
+	// CacheMB sizes the key store's block cache. Default 64.
+	CacheMB int `yaml:"cache_mb"`
+	// KeyStoreNoSync skips the fsync of key-store commits. Never in production.
+	KeyStoreNoSync bool `yaml:"keystore_no_sync"`
+}
+
+// Has reports whether the process runs role.
+func (p PipelineConfig) Has(role string) bool {
+	for _, r := range p.Roles {
+		if strings.EqualFold(strings.TrimSpace(r), role) {
+			return true
+		}
+	}
+	return false
+}
+
 // EventsConfig groups all event-pipeline settings.
 type EventsConfig struct {
+	// Pipeline configures the log-first pipeline. Off unless Brokers is set.
+	Pipeline PipelineConfig `yaml:"pipeline"`
+
 	// MaxBatchSize is the maximum number of events accepted in a single
 	// batch ingest request. Defaults to 1000.
 	MaxBatchSize int `yaml:"max_batch_size"`
@@ -225,6 +277,8 @@ type EventsConfig struct {
 	// and counts events inside the request with group commit and answers
 	// duplicate/conflict definitively. Queued mode publishes to the queue and
 	// lets the worker count them (required for Kafka transport or ClickHouse).
+	// Log mode writes to the raw-events log and answers once it is durable
+	// (tier M; needs events.pipeline).
 	IngestMode string `yaml:"ingest_mode"`
 	// IngestFlushers is the number of parallel group-commit loops in direct
 	// mode. Defaults to 4.
@@ -379,6 +433,9 @@ func validate(cfg *Config) error {
 	}
 	if cfg.Events.Queue.Backend == "kafka" && cfg.Events.Queue.Kafka.Brokers == "" {
 		missing = append(missing, "KAFKA_BROKERS / events.queue.kafka.brokers")
+	}
+	if (cfg.Events.IngestMode == IngestModeLog || len(cfg.Events.Pipeline.Roles) > 0) && cfg.Events.Pipeline.Brokers == "" {
+		missing = append(missing, "PIPELINE_BROKERS / events.pipeline.brokers")
 	}
 	if cfg.Events.IngestSubscriber.Backend == "kafka" && cfg.Events.IngestSubscriber.Kafka.Brokers == "" {
 		missing = append(missing, "KAFKA_BROKERS or KAFKA_INGEST_BROKERS / events.ingest_subscriber.kafka.brokers")

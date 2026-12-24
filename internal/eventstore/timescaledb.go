@@ -32,18 +32,7 @@ func NewTimescale(db *pgxpool.Pool) *TimescaleStore {
 }
 
 func (s *TimescaleStore) Ingest(ctx context.Context, evt domain.Event) (bool, error) {
-	tag, err := s.db.Exec(ctx,
-		`INSERT INTO events
-		 (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at, properties, project_id)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		 ON CONFLICT (project_id, source, id, event_time) DO NOTHING`,
-		evt.Seq, evt.ID, evt.Source, evt.SpecVersion, evt.Type, evt.Subject,
-		evt.Data.SubscriptionID, evt.Data.Value, evt.Time, evt.ReceivedAt, evt.Data.Properties, evt.ProjectID,
-	)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
+	return ingestOne(ctx, s.db, evt)
 }
 
 // UpsertAggregate updates the usage_aggregates table.
@@ -68,7 +57,7 @@ func (s *TimescaleStore) UpsertAggregate(ctx context.Context, evt domain.Event, 
 func (s *TimescaleStore) CheckIdempotency(ctx context.Context, projectID, keyHash string) (bool, string, error) {
 	var eventID string
 	err := s.db.QueryRow(ctx,
-		`SELECT event_id FROM idempotency_keys WHERE project_id = $1 AND key_hash = $2`, projectID, keyHash,
+		`SELECT event_id FROM idempotency_keys WHERE project_id = $1 AND key_hash = $2`, projectID, storedKey(keyHash),
 	).Scan(&eventID)
 	if err == pgx.ErrNoRows {
 		return false, "", nil
@@ -81,8 +70,8 @@ func (s *TimescaleStore) CheckIdempotency(ctx context.Context, projectID, keyHas
 
 func (s *TimescaleStore) StoreIdempotencyKey(ctx context.Context, projectID, keyHash, eventID string) error {
 	_, err := s.db.Exec(ctx,
-		`INSERT INTO idempotency_keys (project_id, key_hash, event_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`,
-		projectID, keyHash, eventID,
+		`INSERT INTO idempotency_keys (project_id, key_hash, event_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+		projectID, storedKey(keyHash), eventID,
 	)
 	return err
 }

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"strconv"
+	"strings"
 )
 
 // applyEnv overlays environment variable values onto cfg.
@@ -52,6 +53,18 @@ func applyEnv(cfg *Config) {
 	overrideInt(&cfg.Events.IdempotencyHorizonDays, "IDEMPOTENCY_HORIZON_DAYS")
 	overrideStr(&cfg.Events.IngestMode, "INGEST_MODE")
 	overrideInt(&cfg.Events.IngestFlushers, "INGEST_FLUSHERS")
+	overrideStr(&cfg.Events.Pipeline.Brokers, "PIPELINE_BROKERS")
+	if v := os.Getenv("PIPELINE_ROLES"); v != "" {
+		cfg.Events.Pipeline.Roles = strings.Split(v, ",")
+	}
+	overrideStr(&cfg.Events.Pipeline.TopicPrefix, "PIPELINE_TOPIC_PREFIX")
+	overrideInt(&cfg.Events.Pipeline.Partitions, "PIPELINE_PARTITIONS")
+	overrideInt(&cfg.Events.Pipeline.Replication, "PIPELINE_REPLICATION")
+	overrideStr(&cfg.Events.Pipeline.DataDir, "PIPELINE_DATA_DIR")
+	overrideStr(&cfg.Events.Pipeline.DedupPartitions, "PIPELINE_DEDUP_PARTITIONS")
+	overrideInt(&cfg.Events.Pipeline.SinkWorkers, "PIPELINE_SINK_WORKERS")
+	overrideInt(&cfg.Events.Pipeline.CacheMB, "PIPELINE_CACHE_MB")
+	overrideBool(&cfg.Events.Pipeline.KeyStoreNoSync, "PIPELINE_KEYSTORE_NO_SYNC")
 	overrideInt(&cfg.Server.MaxImportMB, "MAX_IMPORT_MB")
 	overrideBool(&cfg.Events.EnforceHardCaps, "ENFORCE_HARD_CAPS")
 	overrideStr(&cfg.Events.FileDropRoot, "FILE_DROP_ROOT")

@@ -437,7 +437,7 @@ func (s *E2ESuite) TestHappyFlow_SMSBilling() {
 	// Customer C – 200 SMS in 4 batches of 50 (enterprise plan).
 
 	eventTS := func(d int) string {
-		return periodStart.AddDate(0, 0, d).Format(time.RFC3339)
+		return periodStart.Add(time.Duration(d) * time.Minute).Format(time.RFC3339)
 	}
 
 	buildEvents := func(customerID, subscriptionID string, value int, batchSize, count int, baseKey string) []map[string]any {

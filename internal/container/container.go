@@ -8,6 +8,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/eventstore"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/abaxus/abaxus-api/internal/payments"
+	"github.com/abaxus/abaxus-api/internal/pipeline"
 	"github.com/abaxus/abaxus-api/internal/queue"
 	"github.com/abaxus/abaxus-api/internal/webhooks"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,9 +27,11 @@ type App struct {
 	// Its background DeliveryWorker is constructed separately in main.go (not
 	// stored here) since webhooks.DeliveryWorker takes explicit dependencies
 	// rather than *App, avoiding an import cycle back into this package.
-	Webhooks         *webhooks.Writer
-	PaymentsSvc      *payments.Service
-	Queue            queue.Queue
+	Webhooks    *webhooks.Writer
+	PaymentsSvc *payments.Service
+	Queue       queue.Queue
+	// Gateway writes to the raw-events log when INGEST_MODE=log; nil otherwise.
+	Gateway          *pipeline.Gateway
 	IngestSubscriber queue.Subscriber
 	// EventStore is the single storage abstraction for all event-domain
 	// operations. Use eventstore.NewPostgres, eventstore.NewTimescale, or

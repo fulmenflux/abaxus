@@ -34,6 +34,9 @@ type Options struct {
 	EnforceHardCaps bool
 	// Flushers is the number of parallel group-commit loops in direct mode.
 	Flushers int
+	// Log, when set, selects the log strategy (tier M): events are written to
+	// the raw-events log and acknowledged when durable there.
+	Log logPublisher
 }
 
 type eventService struct {
@@ -59,9 +62,12 @@ func newEventService(repo EventRepository, metrics *observability.Metrics, opts 
 		ttl = 0
 	}
 	svc := &eventService{repo: repo, metrics: metrics, horizonDays: opts.HorizonDays, now: now}
-	if opts.Direct {
+	switch {
+	case opts.Log != nil:
+		svc.sink = newLogSink(opts.Log)
+	case opts.Direct:
 		svc.sink = &directSink{repo: repo, flushers: opts.Flushers}
-	} else {
+	default:
 		svc.sink = queueSink{repo: repo}
 	}
 	if opts.EnforceHardCaps {
@@ -90,15 +96,19 @@ func DirectIngest(app *container.App) bool {
 
 // NewService builds the event service from the application container.
 func NewService(app *container.App) EventService {
+	opts := Options{
+		HorizonDays:     app.Cfg.Events.IdempotencyHorizonDays,
+		Direct:          DirectIngest(app),
+		Flushers:        app.Cfg.Events.IngestFlushers,
+		EnforceHardCaps: app.Cfg.Events.EnforceHardCaps,
+	}
+	if app.Gateway != nil && app.Cfg.Events.IngestMode == config.IngestModeLog {
+		opts.Log = app.Gateway
+	}
 	return newEventService(
 		NewRepository(app.EventStore, app.Queue, app.DB),
 		app.Metrics,
-		Options{
-			HorizonDays:     app.Cfg.Events.IdempotencyHorizonDays,
-			Direct:          DirectIngest(app),
-			Flushers:        app.Cfg.Events.IngestFlushers,
-			EnforceHardCaps: app.Cfg.Events.EnforceHardCaps,
-		},
+		opts,
 	)
 }
 

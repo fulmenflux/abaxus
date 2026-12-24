@@ -1,0 +1,65 @@
+# Experiment: N independent ABAXUS shards (API + PostgreSQL each), to measure whether the write path
+# scales linearly when events are routed by identity. See bench/README.md, "Sharded PostgreSQL".
+# Every shard is pinned to its own cores (cpuset), so shards do not compete; the load generators are
+# pinned to cores 24-31 by run.sh. Ports: API 1810x, PostgreSQL 1543x.
+name: abaxus-shards
+x-pg: &pg
+  image: postgres:16-alpine
+  environment: {POSTGRES_DB: billing, POSTGRES_USER: billing, POSTGRES_PASSWORD: billing}
+  mem_limit: 10g
+  healthcheck: {test: ["CMD-SHELL", "pg_isready -U billing"], interval: 3s, retries: 20}
+x-api: &api
+  build: {context: ../..}
+  image: abaxus-shard-api:bench
+  mem_limit: 4g
+  environment: &apienv
+    API_MASTER_KEY: master_dev_key_change_me
+    ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000001"
+    PORT: "8080"
+    LOG_LEVEL: warn
+    MAX_BATCH_SIZE: "1000"
+    INGEST_MODE: auto
+    INGEST_FLUSHERS: "4"
+services:
+  db0:
+    <<: *pg
+    command: [postgres, -c, shared_buffers=2GB, -c, effective_cache_size=6GB, -c, max_connections=200, -c, max_wal_size=2GB, -c, checkpoint_timeout=15min, -c, wal_compression=on, -c, synchronous_commit=on, -c, shared_preload_libraries=pg_stat_statements]
+    cpuset: "0-3"
+    tmpfs: ["/var/lib/postgresql/data:size=4g"]
+    ports: ["15433:5432"]
+  api0:
+    <<: *api
+    environment:
+      <<: *apienv
+      DATABASE_URL: postgres://billing:billing@db0:5432/billing?sslmode=disable
+    cpuset: "4-7"
+    ports: ["18081:8080"]
+    depends_on: {db0: {condition: service_healthy}}
+  db1:
+    <<: *pg
+    command: [postgres, -c, shared_buffers=2GB, -c, effective_cache_size=6GB, -c, max_connections=200, -c, max_wal_size=2GB, -c, checkpoint_timeout=15min, -c, wal_compression=on, -c, synchronous_commit=on, -c, shared_preload_libraries=pg_stat_statements]
+    cpuset: "8-11"
+    tmpfs: ["/var/lib/postgresql/data:size=4g"]
+    ports: ["15434:5432"]
+  api1:
+    <<: *api
+    environment:
+      <<: *apienv
+      DATABASE_URL: postgres://billing:billing@db1:5432/billing?sslmode=disable
+    cpuset: "12-15"
+    ports: ["18082:8080"]
+    depends_on: {db1: {condition: service_healthy}}
+  db2:
+    <<: *pg
+    command: [postgres, -c, shared_buffers=2GB, -c, effective_cache_size=6GB, -c, max_connections=200, -c, max_wal_size=2GB, -c, checkpoint_timeout=15min, -c, wal_compression=on, -c, synchronous_commit=on, -c, shared_preload_libraries=pg_stat_statements]
+    cpuset: "16-19"
+    tmpfs: ["/var/lib/postgresql/data:size=4g"]
+    ports: ["15435:5432"]
+  api2:
+    <<: *api
+    environment:
+      <<: *apienv
+      DATABASE_URL: postgres://billing:billing@db2:5432/billing?sslmode=disable
+    cpuset: "20-23"
+    ports: ["18083:8080"]
+    depends_on: {db2: {condition: service_healthy}}
