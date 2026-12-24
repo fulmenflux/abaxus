@@ -15,7 +15,7 @@ Usage-based metering and billing that runs where your data already lives.
 
 </div>
 
-ABAXUS meters events, prices them, invoices them, and hands you an audit trail you can defend to a customer, an auditor, or a regulator — all from a single Go binary backed by PostgreSQL. No Kafka. No ClickHouse. No Redis. If you've evaluated OpenMeter or Lago and stalled at "now I need to run four more services," ABAXUS is built for that exact moment.
+[abaxus](https://abaxus.software/?ref=oc-main-readme) meters events, prices them, invoices them, and hands you an audit trail you can defend to a customer, an auditor, or a regulator — all from a single Go binary backed by PostgreSQL. No Kafka. No ClickHouse. No Redis. If you've evaluated OpenMeter or Lago and stalled at "now I need to run four more services," ABAXUS is built for that exact moment.
 
 ## Features
 
