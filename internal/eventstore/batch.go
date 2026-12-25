@@ -151,7 +151,8 @@ func PeriodStart(e domain.Event) time.Time {
 //
 // Concurrent workers write overlapping keys and aggregate rows. Every
 // statement that takes row locks therefore inserts in a fixed order (key
-// claim by project and hash, aggregate upsert by customer, metric and period),
+// claim by project and hash, aggregate upsert by project, customer, metric and
+// period: the primary key order),
 // which makes lock waits queue up instead of forming deadlock cycles.
 func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteMode) (WriteResult, error) {
 	var res WriteResult
@@ -325,10 +326,10 @@ func insertEvents(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode Writ
 		err := tx.QueryRow(ctx, input+`, agg AS (
 			INSERT INTO usage_aggregates (customer_id, metric_key, period_start, period_end, agg_value, event_count, updated_at, project_id)
 			SELECT i.subject, i.type, i.period_start, i.period_start + interval '1 month',
-			       sum(i.value), count(*), now(), min(i.project_id)
+			       sum(i.value), count(*), now(), i.project_id
 			FROM input i
-			GROUP BY i.subject, i.type, i.period_start
-			ORDER BY i.subject, i.type, i.period_start
+			GROUP BY i.project_id, i.subject, i.type, i.period_start
+			ORDER BY i.project_id, i.subject, i.type, i.period_start
 			ON CONFLICT (project_id, customer_id, metric_key, period_start) DO UPDATE
 			SET agg_value   = usage_aggregates.agg_value + EXCLUDED.agg_value,
 			    event_count = usage_aggregates.event_count + EXCLUDED.event_count,
