@@ -173,11 +173,17 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 		payloadHashes[i], times[i] = hashBytes(e.PayloadHash), e.Time
 	}
 
+	// The input position (ord) breaks ties between equal keys, so when one batch
+	// holds the same identity twice the row inserted, and therefore the stored
+	// payload hash, is the first occurrence: the same one the loop below reports
+	// as new. Sorting by (p, h) alone left that choice to the sort.
 	claimed := make(map[string]bool, n) // project + "\x00" + hash
 	rows, err := tx.Query(ctx,
 		`INSERT INTO idempotency_keys (project_id, key_hash, event_id, payload_hash, event_time)
-		 SELECT * FROM unnest($1::text[], $2::bytea[], $3::text[], $4::bytea[], $5::timestamptz[]) AS t(p, h, e, ph, et)
-		 ORDER BY p, h
+		 SELECT p, h, e, ph, et
+		 FROM unnest($1::text[], $2::bytea[], $3::text[], $4::bytea[], $5::timestamptz[])
+		      WITH ORDINALITY AS t(p, h, e, ph, et, ord)
+		 ORDER BY p, h, ord
 		 ON CONFLICT (project_id, key_hash) DO NOTHING
 		 RETURNING project_id, key_hash`,
 		projects, hashes, eventIDs, payloadHashes, times)
