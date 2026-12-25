@@ -142,14 +142,13 @@ func fetch(ctx context.Context, dsn, userQuery, cursorColumn string, cursor *str
 func fetchPostgres(ctx context.Context, dsn, userQuery, cursorColumn string, cursor *string, limit int) ([]row, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	conn, err := pgx.Connect(ctx, dsn)
+	pool, err := pools.postgres(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	defer func() { _ = conn.Close(context.Background()) }()
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("connect: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '30s'`); err != nil {
@@ -224,17 +223,36 @@ func (e *InputError) Unwrap() error { return e.Err }
 // ErrNotFound means no such source.
 var ErrNotFound = errors.New("source not found")
 
-const selectSource = `SELECT id, name, query, cursor_column, mapping, interval_seconds, batch_size, cursor_value,
-	active, last_run_at, COALESCE(last_error,''), last_rows FROM sql_sources`
+const selectSource = `SELECT ` + sourceColumns + ` FROM sql_sources`
 
-func scanSource(r pgx.Row) (SQLSource, error) {
+// sourceColumns are the columns scanSource reads, in its order.
+const sourceColumns = `id, name, query, cursor_column, mapping, interval_seconds, batch_size, cursor_value,
+	active, last_run_at, COALESCE(last_error,''), last_rows`
+
+func scanSource(r pgx.Row, extra ...any) (SQLSource, error) {
 	var src SQLSource
 	var mapping []byte
-	if err := r.Scan(&src.ID, &src.Name, &src.Query, &src.CursorColumn, &mapping, &src.IntervalSeconds, &src.BatchSize,
-		&src.Cursor, &src.Active, &src.LastRunAt, &src.LastError, &src.LastRows); err != nil {
+	dest := append([]any{&src.ID, &src.Name, &src.Query, &src.CursorColumn, &mapping, &src.IntervalSeconds, &src.BatchSize,
+		&src.Cursor, &src.Active, &src.LastRunAt, &src.LastError, &src.LastRows}, extra...)
+	if err := r.Scan(dest...); err != nil {
 		return src, err
 	}
 	return src, json.Unmarshal(mapping, &src.Mapping)
+}
+
+// claimed is a source read for a poll: the public fields plus the project and
+// the encrypted connection string, read in the same statement as the claim.
+type claimed struct {
+	src     SQLSource
+	project string
+	enc     string
+}
+
+func scanClaimed(r pgx.Row) (claimed, error) {
+	var c claimed
+	var err error
+	c.src, err = scanSource(r, &c.project, &c.enc)
+	return c, err
 }
 
 // Get returns one source of the project.
@@ -278,16 +296,15 @@ func (s *SQLService) Delete(ctx context.Context, id string) error {
 
 // RunNow polls one source once and returns what happened.
 func (s *SQLService) RunNow(ctx context.Context, id string) (Summary, error) {
-	var sum Summary
-	var projectID, enc string
-	if err := s.db.QueryRow(ctx, `SELECT project_id, dsn_enc FROM sql_sources WHERE id=$1 AND project_id=$2`, id, project(ctx)).
-		Scan(&projectID, &enc); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return sum, ErrNotFound
-		}
-		return sum, err
+	c, err := scanClaimed(s.db.QueryRow(ctx,
+		`SELECT `+sourceColumns+`, project_id, dsn_enc FROM sql_sources WHERE id=$1 AND project_id=$2`, id, project(ctx)))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Summary{}, ErrNotFound
 	}
-	return s.poll(ctx, id, projectID, enc)
+	if err != nil {
+		return Summary{}, err
+	}
+	return s.poll(ctx, c)
 }
 
 // poll reads one batch, ingests it and moves the cursor.
@@ -296,7 +313,12 @@ func (s *SQLService) RunNow(ctx context.Context, id string) (Summary, error) {
 // failure re-reads the same rows next time, and the event ids (source, row id)
 // keep that from counting anything twice. Rows that cannot be mapped are
 // reported in last_error and skipped: one bad row must not stop the source.
-func (s *SQLService) poll(ctx context.Context, id, projectID, enc string) (sum Summary, err error) {
+//
+// The source row comes from the claim (or RunNow's read), so a poll reads it
+// once; the new cursor and the run status are written in one statement.
+func (s *SQLService) poll(ctx context.Context, c claimed) (sum Summary, err error) {
+	src := c.src
+	var cursor *string // the new cursor, set once the batch is ingested
 	defer func() {
 		msg := ""
 		switch {
@@ -305,20 +327,20 @@ func (s *SQLService) poll(ctx context.Context, id, projectID, enc string) (sum S
 		case len(sum.Errors) > 0:
 			msg = fmt.Sprintf("%d rows skipped: %s", sum.Rejected, sum.Errors[0])
 		}
-		_, _ = s.db.Exec(context.Background(), `
+		_, uerr := s.db.Exec(context.Background(), `
 			UPDATE sql_sources SET last_run_at = now(),
+			  cursor_value = COALESCE($4, cursor_value),
 			  last_error = CASE WHEN $3 = 0 AND $2 = '' THEN
 			                 CASE WHEN last_error LIKE '% skipped:%' THEN last_error ELSE NULL END
 			               ELSE NULLIF($2,'') END,
 			  last_rows = CASE WHEN $3 = 0 AND $2 = '' THEN last_rows ELSE $3 END
-			WHERE id = $1`, id, msg, sum.Received)
+			WHERE id = $1`, src.ID, msg, sum.Received, cursor)
+		if err == nil && cursor != nil {
+			err = uerr // the cursor did not move: report it, the rows are read again next time
+		}
 	}()
 
-	src, err := scanSource(s.db.QueryRow(ctx, selectSource+` WHERE id=$1`, id))
-	if err != nil {
-		return sum, err
-	}
-	dsnBytes, err := encryption.Decrypt(s.encKey, enc)
+	dsnBytes, err := encryption.Decrypt(s.encKey, c.enc)
 	if err != nil {
 		return sum, fmt.Errorf("decrypt connection string: %w", err)
 	}
@@ -349,12 +371,12 @@ func (s *SQLService) poll(ctx context.Context, id, projectID, enc string) (sum S
 		evs = append(evs, ev)
 		labels = append(labels, fmt.Sprintf("row %d", i+1))
 	}
-	ingestCtx := middleware.WithProjectID(ctx, projectID)
+	ingestCtx := middleware.WithProjectID(ctx, c.project)
 	if infra := IngestEvents(ingestCtx, s.svc, evs, labels, &sum); infra != nil {
 		return sum, infra
 	}
-	_, err = s.db.Exec(ctx, `UPDATE sql_sources SET cursor_value=$2 WHERE id=$1`, id, rows[len(rows)-1].cur)
-	return sum, err
+	cursor = &rows[len(rows)-1].cur
+	return sum, nil
 }
 
 // Run polls every due source until ctx ends.
@@ -377,23 +399,24 @@ func (s *SQLService) runDue(ctx context.Context) {
 	rows, err := s.db.Query(ctx, `
 		UPDATE sql_sources SET last_run_at = now()
 		 WHERE active AND (last_run_at IS NULL OR last_run_at + make_interval(secs => interval_seconds) <= now())
-		RETURNING id, project_id, dsn_enc`)
+		RETURNING `+sourceColumns+`, project_id, dsn_enc`)
 	if err != nil {
 		s.log.Error().Err(err).Msg("claim sql sources")
 		return
 	}
-	type due struct{ id, project, enc string }
-	var list []due
+	var list []claimed
 	for rows.Next() {
-		var d due
-		if err := rows.Scan(&d.id, &d.project, &d.enc); err == nil {
-			list = append(list, d)
+		c, err := scanClaimed(rows)
+		if err != nil {
+			s.log.Error().Err(err).Msg("read claimed sql source")
+			continue
 		}
+		list = append(list, c)
 	}
 	rows.Close()
-	for _, d := range list {
-		if _, err := s.poll(ctx, d.id, d.project, d.enc); err != nil {
-			s.log.Warn().Err(err).Str("source", d.id).Msg("sql source poll failed")
+	for _, c := range list {
+		if _, err := s.poll(ctx, c); err != nil {
+			s.log.Warn().Err(err).Str("source", c.src.ID).Msg("sql source poll failed")
 		}
 	}
 }

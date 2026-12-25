@@ -114,12 +114,16 @@ func (s *FileService) Create(ctx context.Context, in FileSourceInput) (FileSourc
 	return s.Get(ctx, id)
 }
 
-const selectFile = `SELECT id, name, folder, mapping, interval_seconds, active, last_run_at, COALESCE(last_error,''), last_files FROM file_sources`
+// fileColumns are the columns scanFile reads, in its order.
+const fileColumns = `id, name, folder, mapping, interval_seconds, active, last_run_at, COALESCE(last_error,''), last_files`
 
-func scanFile(r pgx.Row) (FileSource, error) {
+const selectFile = `SELECT ` + fileColumns + ` FROM file_sources`
+
+func scanFile(r pgx.Row, extra ...any) (FileSource, error) {
 	var f FileSource
 	var m []byte
-	if err := r.Scan(&f.ID, &f.Name, &f.Folder, &m, &f.IntervalSeconds, &f.Active, &f.LastRunAt, &f.LastError, &f.LastFiles); err != nil {
+	dest := append([]any{&f.ID, &f.Name, &f.Folder, &m, &f.IntervalSeconds, &f.Active, &f.LastRunAt, &f.LastError, &f.LastFiles}, extra...)
+	if err := r.Scan(dest...); err != nil {
 		return f, err
 	}
 	return f, json.Unmarshal(m, &f.Mapping)
@@ -297,31 +301,35 @@ func (s *FileService) Run(ctx context.Context) {
 	}
 }
 
+// runDue claims each due source and polls it. The claim returns the source
+// row, so each due source costs one statement before its poll, not two.
 func (s *FileService) runDue(ctx context.Context) {
 	rows, err := s.db.Query(ctx, `
 		UPDATE file_sources SET last_run_at = now()
 		 WHERE active AND (last_run_at IS NULL OR last_run_at + make_interval(secs => interval_seconds) <= now())
-		RETURNING id, project_id`)
+		RETURNING `+fileColumns+`, project_id`)
 	if err != nil {
 		s.log.Error().Err(err).Msg("claim file sources")
 		return
 	}
-	type due struct{ id, project string }
+	type due struct {
+		src     FileSource
+		project string
+	}
 	var list []due
 	for rows.Next() {
 		var d due
-		if rows.Scan(&d.id, &d.project) == nil {
-			list = append(list, d)
+		var err error
+		if d.src, err = scanFile(rows, &d.project); err != nil {
+			s.log.Error().Err(err).Msg("read claimed file source")
+			continue
 		}
+		list = append(list, d)
 	}
 	rows.Close()
 	for _, d := range list {
-		f, err := scanFile(s.db.QueryRow(ctx, selectFile+` WHERE id=$1`, d.id))
-		if err != nil {
-			continue
-		}
-		if _, err := s.poll(ctx, f, d.project); err != nil {
-			s.log.Warn().Err(err).Str("source", d.id).Msg("file source poll failed")
+		if _, err := s.poll(ctx, d.src, d.project); err != nil {
+			s.log.Warn().Err(err).Str("source", d.src.ID).Msg("file source poll failed")
 		}
 	}
 }

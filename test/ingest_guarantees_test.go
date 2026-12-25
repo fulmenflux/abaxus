@@ -48,6 +48,7 @@ type ingestStack struct {
 	mode  string
 	drop  string // events.file_drop_root of this stack
 	app   *fiber.App
+	capp  *container.App // the application the routes were built from
 	db    *pgxpool.Pool
 	store eventstore.EventStore
 	seq   int
@@ -174,7 +175,7 @@ func startIngestStacks(t *testing.T) map[string]*ingestStack {
 		worker := pgq.New(app)
 		go worker.Start(ctx, "ingest-test-worker")
 
-		stacks[mode] = &ingestStack{mode: mode, drop: dropRoot, app: server.Build(app), db: pool, store: store}
+		stacks[mode] = &ingestStack{mode: mode, drop: dropRoot, app: server.Build(app), capp: app, db: pool, store: store}
 	}
 	return stacks
 }

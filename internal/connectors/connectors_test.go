@@ -137,3 +137,18 @@ func TestParseOTLPRejectsNonOTLP(t *testing.T) {
 }
 
 func stringsReader(s string) *strings.Reader { return strings.NewReader(s) }
+
+func TestLookupPaths(t *testing.T) {
+	rec := map[string]any{"a": map[string]any{"b": map[string]any{"c": "deep"}, "": "empty key"}, "x": "top", "n": 3.0}
+	for path, want := range map[string]any{"x": "top", "a.b.c": "deep", "a.": "empty key", "n": 3.0} {
+		got, ok := lookup(rec, path)
+		require.True(t, ok, path)
+		require.Equal(t, want, got, path)
+	}
+	for _, path := range []string{"", "missing", "x.y", "a.b.c.d", "a..c", ".x"} {
+		_, ok := lookup(rec, path)
+		require.False(t, ok, path)
+	}
+	allocs := testing.AllocsPerRun(100, func() { _, _ = lookup(rec, "a.b.c") })
+	require.Zero(t, allocs)
+}
