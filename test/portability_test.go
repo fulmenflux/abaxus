@@ -120,6 +120,20 @@ func TestProjectMovesBetweenInstances(t *testing.T) {
 		var bal decimal.Decimal
 		require.NoError(t, dst.db.QueryRow(ctx, `SELECT sum(amount) FROM wallet_ledger WHERE project_id=$1 AND customer_id='cust_mv'`, target).Scan(&bal))
 		assert.Equal(t, "60", bal.String(), "50 + 25 - 15, not doubled")
+		// The running balance agrees with the ledger, and the ledger keeps
+		// the source's order (it is loaded in batches).
+		_, srcWallet := src.json(t, "GET", "/v1/wallets/cust_mv", nil)
+		code, dstOut := dst.call(t, "GET", "/v1/wallets/cust_mv", target, "", nil)
+		require.Equal(t, http.StatusOK, code)
+		dstWallet := jsonMap(dstOut)
+		assert.Equal(t, "60", dstWallet["balance"])
+		amounts := func(w map[string]any) (out []any) {
+			for _, e := range w["entries"].([]any) {
+				out = append(out, e.(map[string]any)["amount"])
+			}
+			return out
+		}
+		assert.Equal(t, amounts(srcWallet), amounts(dstWallet))
 	})
 
 	t.Run("the imported project keeps operating", func(t *testing.T) {

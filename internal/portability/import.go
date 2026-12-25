@@ -113,6 +113,29 @@ func Import(ctx context.Context, db *pgxpool.Pool, targetProject string, b *Bund
 		evBatch = evBatch[:0]
 		return nil
 	}
+	// Ledger rows are written in batches, not one statement each: the
+	// running balance is maintained per statement, so a batch updates each
+	// wallet's balance once.
+	var walletBatch []json.RawMessage
+	flushWallets := func() error {
+		if len(walletBatch) == 0 {
+			return nil
+		}
+		raw, err := json.Marshal(walletBatch)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO wallet_ledger (project_id, customer_id, kind, amount, currency, reference, note, created_at)
+			SELECT $2::text, r.customer_id, r.kind, r.amount, r.currency, r.reference, r.note, r.created_at
+			  FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS e(row, n),
+			       LATERAL jsonb_populate_record(NULL::wallet_ledger, e.row) AS r
+			 ORDER BY e.n`, string(raw), targetProject); err != nil {
+			return fmt.Errorf("import wallet ledger: %w", err)
+		}
+		walletBatch = walletBatch[:0]
+		return nil
+	}
 
 	// One Seq for the whole bundle: events keep the bundle's order in seq,
 	// which breaks ties between equal event times (aggregation "last").
@@ -132,11 +155,19 @@ func Import(ctx context.Context, db *pgxpool.Pool, targetProject string, b *Bund
 				}
 			}
 		case KindWallet:
-			added, err := importWallet(ctx, tx, rec.Data, targetProject, walletHad)
+			add, err := walletRowToAdd(ctx, tx, rec.Data, targetProject, walletHad)
 			if err != nil {
 				return rep, err
 			}
-			bump(rec.Kind, added)
+			bump(rec.Kind, add)
+			if add {
+				walletBatch = append(walletBatch, rec.Data)
+				if len(walletBatch) >= eventBatch {
+					if err := flushWallets(); err != nil {
+						return rep, err
+					}
+				}
+			}
 		case KindCounter:
 			added, err := importCounter(ctx, tx, rec.Data, targetProject)
 			if err != nil {
@@ -160,6 +191,9 @@ func Import(ctx context.Context, db *pgxpool.Pool, targetProject string, b *Bund
 		}
 	}
 	if err := flush(); err != nil {
+		return rep, err
+	}
+	if err := flushWallets(); err != nil {
 		return rep, err
 	}
 
@@ -199,7 +233,11 @@ func genericInsert(kind string) (sql string, withProject bool, ok bool) {
 	return fmt.Sprintf(`INSERT INTO %s SELECT (jsonb_populate_record(NULL::%s, %s)).* ON CONFLICT DO NOTHING`, table, table, row), scoped, true
 }
 
-func importWallet(ctx context.Context, tx pgx.Tx, raw json.RawMessage, project string, had map[string]bool) (bool, error) {
+// walletRowToAdd reports whether a ledger row of the bundle is to be loaded:
+// a wallet that already has entries in the target is left alone, because a
+// ledger is only ever loaded whole, so importing twice cannot add credit
+// twice. had remembers the answer per customer.
+func walletRowToAdd(ctx context.Context, tx pgx.Tx, raw json.RawMessage, project string, had map[string]bool) (bool, error) {
 	var r struct {
 		CustomerID string `json:"customer_id"`
 	}
@@ -214,16 +252,7 @@ func importWallet(ctx context.Context, tx pgx.Tx, raw json.RawMessage, project s
 		}
 		had[r.CustomerID] = seen
 	}
-	// A wallet that already has entries is left alone: a ledger is only ever
-	// loaded whole, so importing twice cannot add credit twice.
-	if seen {
-		return false, nil
-	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO wallet_ledger (project_id, customer_id, kind, amount, currency, reference, note, created_at)
-		SELECT $2::text, customer_id, kind, amount, currency, reference, note, created_at
-		  FROM jsonb_populate_record(NULL::wallet_ledger, $1::jsonb)`, string(raw), project)
-	return err == nil, err
+	return !seen, nil
 }
 
 // importCounter keeps the higher of the two counters, so numbering never goes

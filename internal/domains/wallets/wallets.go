@@ -1,5 +1,7 @@
 // Package wallets holds prepaid credit balances. A balance is the sum of an
 // append-only ledger; grants add, debits subtract, corrections are new rows.
+// A trigger on the ledger keeps that sum in wallet_balances, so reading a
+// balance does not depend on how long the ledger is.
 // Debits are serialised per customer, so concurrent debits can never take a
 // balance below zero.
 package wallets
@@ -83,11 +85,20 @@ func (s *Service) customerExists(ctx context.Context, customerID string) error {
 // Balance returns the balance and currency. exists is false when the customer
 // has no ledger rows, so callers can tell "no wallet" from "empty wallet".
 func (s *Service) Balance(ctx context.Context, customerID string) (bal decimal.Decimal, currency string, exists bool, err error) {
-	err = s.db.QueryRow(ctx, `
-		SELECT COALESCE(sum(amount), 0), COALESCE(max(currency), ''), count(*) > 0
-		  FROM wallet_ledger WHERE project_id = $1 AND customer_id = $2`,
-		project(ctx), customerID).Scan(&bal, &currency, &exists)
-	return
+	return readBalance(ctx, s.db, project(ctx), customerID)
+}
+
+// readBalance is a primary-key read of the running balance. No row means the
+// ledger has no entries for the customer.
+func readBalance(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}, pid, customerID string) (bal decimal.Decimal, currency string, exists bool, err error) {
+	err = q.QueryRow(ctx, `SELECT balance, currency FROM wallet_balances WHERE project_id = $1 AND customer_id = $2`,
+		pid, customerID).Scan(&bal, &currency)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return decimal.Zero, "", false, nil
+	}
+	return bal, currency, err == nil, err
 }
 
 // Get returns the wallet with its latest entries.
@@ -169,12 +180,10 @@ func (s *Service) post(ctx context.Context, customerID, kind string, signed deci
 		}
 	}
 
-	var bal decimal.Decimal
-	var cur string
-	var exists bool
-	if err := tx.QueryRow(ctx, `
-		SELECT COALESCE(sum(amount), 0), COALESCE(max(currency), ''), count(*) > 0
-		  FROM wallet_ledger WHERE project_id = $1 AND customer_id = $2`, pid, customerID).Scan(&bal, &cur, &exists); err != nil {
+	// The advisory lock serialises this wallet's postings, so the balance read
+	// here is the one the insert below builds on.
+	bal, cur, exists, err := readBalance(ctx, tx, pid, customerID)
+	if err != nil {
 		return out, false, err
 	}
 	currency := p.Currency
