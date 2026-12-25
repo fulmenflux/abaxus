@@ -2,6 +2,8 @@
 package middleware
 
 import (
+	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/gofiber/fiber/v2"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/rs/zerolog"
 )
@@ -25,6 +28,7 @@ type Middleware struct {
 	log       zerolog.Logger
 	metrics   *observability.Metrics
 	masterKey string
+	keys      *keyCache // nil when security.api_key_cache_seconds is 0
 }
 
 // New creates a Middleware from the application container.
@@ -34,6 +38,7 @@ func New(app *container.App) *Middleware {
 		log:       app.Log,
 		metrics:   app.Metrics,
 		masterKey: app.Cfg.Security.MasterKey,
+		keys:      newKeyCache(time.Duration(app.Cfg.Security.APIKeyCacheSeconds)*time.Second, time.Now),
 	}
 }
 
@@ -93,20 +98,42 @@ func (m *Middleware) Auth(c *fiber.Ctx) error {
 	}
 
 	hash := idgen.HashKey(token)
-	var key domain.APIKey
-	err := m.db.QueryRow(c.UserContext(),
-		`SELECT id, name, prefix, key_hash, key_type, active, project_id, created_at
-		 FROM api_keys WHERE key_hash = $1`, hash,
-	).Scan(&key.ID, &key.Name, &key.Prefix, &key.KeyHash, &key.KeyType, &key.Active, &key.ProjectID, &key.CreatedAt)
-	if err != nil || !key.Active {
+	key, ok := m.keys.get(hash)
+	if !ok {
+		var err error
+		if key, err = m.lookupKey(c.UserContext(), hash); err != nil {
+			return apperr.WriteError(c, fiber.StatusUnauthorized, "UNAUTHORIZED", "Invalid API key", "")
+		}
+	}
+	if key == nil {
 		return apperr.WriteError(c, fiber.StatusUnauthorized, "UNAUTHORIZED", "Invalid API key", "")
 	}
 
-	c.Locals(apiKeyLocalsKey, &key)
+	c.Locals(apiKeyLocalsKey, key)
 	// Inject project_id into the Go context so all downstream services and
 	// repositories can scope queries without touching handler signatures.
 	c.SetUserContext(WithProjectID(c.UserContext(), key.ProjectID))
 	return c.Next()
+}
+
+// lookupKey reads the key with this hash from the database and caches the
+// answer. It returns nil and no error for a key that does not exist or is
+// inactive; a database error is returned and not cached.
+func (m *Middleware) lookupKey(ctx context.Context, hash string) (*domain.APIKey, error) {
+	var key domain.APIKey
+	err := m.db.QueryRow(ctx,
+		`SELECT id, name, prefix, key_hash, key_type, active, project_id, created_at
+		 FROM api_keys WHERE key_hash = $1`, hash,
+	).Scan(&key.ID, &key.Name, &key.Prefix, &key.KeyHash, &key.KeyType, &key.Active, &key.ProjectID, &key.CreatedAt)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows) || (err == nil && !key.Active):
+		m.keys.putBad(hash)
+		return nil, nil
+	case err != nil:
+		return nil, err
+	}
+	m.keys.putKey(hash, &key)
+	return &key, nil
 }
 
 // Recovery catches panics and returns a 500.
