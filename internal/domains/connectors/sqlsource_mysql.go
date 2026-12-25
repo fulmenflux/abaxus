@@ -41,17 +41,10 @@ func mysqlConfig(dsn string) (*mysql.Config, error) {
 func fetchMySQL(ctx context.Context, dsn, userQuery, cursorColumn string, cursor *string, limit int) ([]row, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	cfg, err := mysqlConfig(dsn)
+	db, err := pools.mysql(dsn)
 	if err != nil {
 		return nil, err
 	}
-	connector, err := mysql.NewConnector(cfg)
-	if err != nil {
-		return nil, err
-	}
-	db := sql.OpenDB(connector)
-	defer func() { _ = db.Close() }()
-	db.SetMaxOpenConns(1)
 
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

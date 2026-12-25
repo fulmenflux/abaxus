@@ -12,9 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	connectorsdomain "github.com/abaxus/abaxus-api/internal/domains/connectors"
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -201,6 +203,66 @@ func TestSQLSourceConnector(t *testing.T) {
 		code, _ = st.json(t, "POST", "/v1/connectors/sql/"+id+"/run", nil)
 		assert.Equal(t, http.StatusNotFound, code)
 	})
+
+	t.Run("the background loop claims and polls a due source", func(t *testing.T) {
+		in := map[string]any{}
+		for k, v := range good {
+			in[k] = v
+		}
+		in["name"] = "loop"
+		in["mapping"] = map[string]any{"id": "id", "subject": "acct", "type_name": "sql_tokens_loop", "value": "tokens"}
+		code, src := create(in)
+		require.Equal(t, http.StatusCreated, code, "%v", src)
+		loopCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); connectorsdomain.New(st.capp).SQL().Run(loopCtx) }()
+		defer func() { stop(); <-done }()
+		eventually(t, 20*time.Second, "polled by the loop", func() bool {
+			var rows int64
+			var cursor *string
+			err := st.db.QueryRow(ctx, `SELECT last_rows, cursor_value FROM sql_sources WHERE id=$1`, src["id"]).Scan(&rows, &cursor)
+			return err == nil && rows == 5 && cursor != nil && *cursor == "5"
+		})
+	})
+
+	t.Run("polls reuse the connection to the source database", func(t *testing.T) {
+		const app = "abaxus_sql_reuse_test"
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		in := map[string]any{}
+		for k, v := range good {
+			in[k] = v
+		}
+		in["name"], in["dsn"] = "reuse", dsn+sep+"application_name="+app
+		in["mapping"] = map[string]any{"id": "id", "subject": "acct", "type_name": "sql_tokens_reuse", "value": "tokens"}
+		code, src := create(in)
+		require.Equal(t, http.StatusCreated, code, "%v", src)
+		backends := func() []int {
+			rows, err := st.db.Query(ctx, `SELECT pid FROM pg_stat_activity WHERE application_name = $1 ORDER BY pid`, app)
+			require.NoError(t, err)
+			defer rows.Close()
+			var pids []int
+			for rows.Next() {
+				var pid int
+				require.NoError(t, rows.Scan(&pid))
+				pids = append(pids, pid)
+			}
+			return pids
+		}
+		var first []int
+		for i := range 3 {
+			code, s := st.json(t, "POST", "/v1/connectors/sql/"+src["id"].(string)+"/run", nil)
+			require.Equal(t, http.StatusOK, code, "%v", s)
+			pids := backends()
+			require.Len(t, pids, 1, "run %d: one connection stays open between polls", i+1)
+			if first == nil {
+				first = pids
+			}
+			assert.Equal(t, first, pids, "run %d: the same connection", i+1)
+		}
+	})
 }
 
 func TestOTLPProtobuf(t *testing.T) {
@@ -362,6 +424,21 @@ func TestFileDropConnector(t *testing.T) {
 		s := run()
 		assert.EqualValues(t, 1, s["accepted"])
 		assert.True(t, exists("notes.txt"))
+	})
+
+	t.Run("the background loop claims and polls a due source", func(t *testing.T) {
+		// The source was run by hand above; make it due again.
+		_, err := st.db.Exec(ctx, `UPDATE file_sources SET last_run_at = NULL WHERE id = $1`, id)
+		require.NoError(t, err)
+		drop("loop.ndjson", `{"rid":"l1","acct":"`+cust+`","n":4}`+"\n", time.Minute)
+		loopCtx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); connectorsdomain.New(st.capp).Files().Run(loopCtx) }()
+		defer func() { stop(); <-done }()
+		eventually(t, 15*time.Second, "moved to processed by the loop", func() bool { return exists("processed/loop.ndjson") })
+		eventually(t, 10*time.Second, "stored", func() bool {
+			return st.count(t, `SELECT count(*) FROM events WHERE id = 'l1' AND subject = $1`, cust) == 1
+		})
 	})
 
 	t.Run("listed, then deleted", func(t *testing.T) {

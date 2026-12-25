@@ -54,10 +54,14 @@ func (m Mapping) Validate() error {
 	return nil
 }
 
-// lookup finds a dotted path in a decoded JSON object.
+// lookup finds a dotted path in a decoded JSON object. It walks the path
+// with strings.Cut, so it allocates nothing: it runs for every mapped field
+// of every record.
 func lookup(rec map[string]any, path string) (any, bool) {
 	var cur any = rec
-	for _, part := range strings.Split(path, ".") {
+	for rest, more := path, true; more; {
+		var part string
+		part, rest, more = strings.Cut(rest, ".")
 		obj, ok := cur.(map[string]any)
 		if !ok {
 			return nil, false
