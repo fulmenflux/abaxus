@@ -88,18 +88,7 @@ func (h *Handler) Check(c *fiber.Ctx) error {
 
 	ctx := c.UserContext()
 
-	subs, err := h.repo.ListActiveSubscriptions(ctx, customerID)
-	if err != nil {
-		h.log.Error().Err(err).Msg("load active subscriptions")
-		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")
-	}
-
-	planKeys := make([]PlanKey, len(subs))
-	for i, s := range subs {
-		planKeys[i] = PlanKey{PlanID: s.PlanID, PlanVersion: s.PlanVersion}
-	}
-
-	defs, err := h.repo.ListDefinitionsForPlans(ctx, planKeys)
+	defs, err := h.repo.ListDefinitionsForCustomer(ctx, customerID)
 	if err != nil {
 		h.log.Error().Err(err).Msg("load entitlement definitions")
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "DB_ERROR", "database error", "")

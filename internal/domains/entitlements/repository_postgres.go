@@ -67,6 +67,30 @@ func (r *postgresEntitlementRepository) ListDefinitionsForPlans(ctx context.Cont
 		args = append(args, pid)
 	}
 
+	return r.scanDefinitions(ctx, query, args...)
+}
+
+// ListDefinitionsForCustomer is ListActiveSubscriptions and
+// ListDefinitionsForPlans in one round trip. The IN subquery keeps the set
+// semantics of the IN list: a plan version held by two subscriptions is not
+// counted twice (a join would double its limits).
+func (r *postgresEntitlementRepository) ListDefinitionsForCustomer(ctx context.Context, customerID string) ([]domain.EntitlementDefinition, error) {
+	subs := `SELECT plan_id, plan_version FROM subscriptions WHERE customer_id = $1 AND status = 'active'`
+	query := `SELECT id, plan_id, plan_version, feature_key, display_name, type, value,
+	                 COALESCE(metric_key,''), created_at
+	          FROM entitlement_definitions
+	          WHERE (plan_id, plan_version) IN (`
+	args := []any{customerID}
+	if pid := middleware.ProjectIDFromContext(ctx); pid != "" {
+		args = append(args, pid)
+		query += subs + ` AND project_id = $2) AND project_id = $2`
+	} else {
+		query += subs + `)`
+	}
+	return r.scanDefinitions(ctx, query, args...)
+}
+
+func (r *postgresEntitlementRepository) scanDefinitions(ctx context.Context, query string, args ...any) ([]domain.EntitlementDefinition, error) {
 	rows, err := r.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
