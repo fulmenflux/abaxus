@@ -26,7 +26,15 @@ func BenchmarkRawMessage(b *testing.B) {
 	e := benchEvent(1)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_, _ = RawMessage(&e)
+		_, _ = RawMessage(&e, RecordFormatJSON)
+	}
+}
+
+func BenchmarkRawMessageBinary(b *testing.B) {
+	e := benchEvent(1)
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = RawMessage(&e, RecordFormatBinary)
 	}
 }
 
@@ -38,6 +46,17 @@ func BenchmarkSinkDecodeEvent(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		var out domain.Event
 		_ = json.Unmarshal(v, &out)
+	}
+}
+
+func BenchmarkSinkDecodeBinary(b *testing.B) {
+	e := benchEvent(1)
+	v := AppendBinaryRecord(nil, &e)
+	b.SetBytes(int64(len(v)))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		var out domain.Event
+		_ = DecodeRecord(v, &out)
 	}
 }
 
@@ -56,7 +75,7 @@ func BenchmarkDecide1000(b *testing.B) {
 		b.StopTimer()
 		for i := range batch {
 			e := benchEvent(n*1000 + i)
-			m, _ := RawMessage(&e)
+			m, _ := RawMessage(&e, RecordFormatJSON)
 			m.Partition, m.Offset = 0, int64(i)
 			batch[i] = m
 		}

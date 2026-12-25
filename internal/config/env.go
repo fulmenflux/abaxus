@@ -69,6 +69,7 @@ func applyEnv(cfg *Config) {
 	overrideInt(&cfg.Events.Pipeline.SinkWorkers, "PIPELINE_SINK_WORKERS")
 	overrideInt(&cfg.Events.Pipeline.CacheMB, "PIPELINE_CACHE_MB")
 	overrideBool(&cfg.Events.Pipeline.KeyStoreNoSync, "PIPELINE_KEYSTORE_NO_SYNC")
+	overrideStr(&cfg.Events.Pipeline.RecordFormat, "PIPELINE_RECORD_FORMAT")
 	overrideInt(&cfg.Server.MaxImportMB, "MAX_IMPORT_MB")
 	overrideBool(&cfg.Events.EnforceHardCaps, "ENFORCE_HARD_CAPS")
 	overrideStr(&cfg.Events.FileDropRoot, "FILE_DROP_ROOT")

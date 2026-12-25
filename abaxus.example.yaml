@@ -91,13 +91,15 @@ events:
   # Log pipeline (tier M). Off unless brokers are set. See docs/pipeline.md.
   # Env: PIPELINE_BROKERS, PIPELINE_ROLES (gateway,dedup,sink), PIPELINE_PARTITIONS,
   #      PIPELINE_REPLICATION, PIPELINE_DATA_DIR, PIPELINE_DEDUP_PARTITIONS,
-  #      PIPELINE_SINK_WORKERS, PIPELINE_CACHE_MB, PIPELINE_TOPIC_PREFIX
+  #      PIPELINE_SINK_WORKERS, PIPELINE_CACHE_MB, PIPELINE_TOPIC_PREFIX,
+  #      PIPELINE_RECORD_FORMAT
   # pipeline:
   #   brokers: redpanda:9092
   #   roles: [gateway, dedup, sink]
   #   partitions: 8        # fixes the number of key shards
   #   replication: 3
   #   data_dir: /var/lib/abaxus/keystore
+  #   record_format: json  # or binary, once every process reads it (docs/pipeline.md)
 
   # Parallel group-commit loops in direct mode. Match to the database's cores:
   # 4 was best on a 4-CPU PostgreSQL, 8 and 16 were slower (bench/README.md).

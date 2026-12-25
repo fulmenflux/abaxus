@@ -56,6 +56,7 @@ Verified by `internal/pipeline` (copies from two gateways, a crash between publi
 | `dedup_partitions` | `PIPELINE_DEDUP_PARTITIONS` | all | partitions this process owns, e.g. `0-3,6` |
 | `sink_workers` | `PIPELINE_SINK_WORKERS` | `4` | parallel PostgreSQL writers |
 | `cache_mb` | `PIPELINE_CACHE_MB` | `64` | key store block cache |
+| `record_format` | `PIPELINE_RECORD_FORMAT` | `json` | format the gateway writes to the raw log: `json` or `binary`; every role reads both |
 
 Topics are created at start-up. Choose `partitions` for the growth you expect: changing it later re-keys the log.
 
@@ -66,6 +67,7 @@ Topics are created at start-up. Choose `partitions` for the growth you expect: c
 - **Retention.** Keep the raw log longer than the longest outage you want to survive plus the replay time (days, not hours).
 - **PostgreSQL down.** Producers keep being acknowledged; the sink retries the same batch with backoff and the log absorbs the backlog. Reads of usage go stale (`lag_seconds`). Nothing is skipped.
 - **A record PostgreSQL refuses** for a reason that belongs to the data (SQLSTATE class 22 or 23) is isolated by bisection and, after three attempts, parked on `<prefix>.dead` with the reason in a header, and logged at error level. Usage is **not counted** for it until it is fixed and republished. There is no replay tool yet.
+- **Record format.** The raw and accepted logs carry each event as JSON or as a compact binary record (one tag byte, then length-prefixed fields). Every role reads both, so a log holding both is normal during an upgrade and a replay of old records works. The binary record costs the gateway about a quarter of the JSON encode and the sink about a ninth of the JSON decode. To switch: upgrade every process to a version that reads binary records, then set `record_format: binary` on the gateways. To downgrade to a version that does not read them: set `json` on the gateways, wait until the sink has read every binary record (lag zero), then downgrade; an older sink would park binary records on the dead topic. Anomaly payloads and dead-topic records are always JSON.
 - **Lag.** The freshness figure to watch is the distance between the raw log's end offset and the sink group's committed offset (`rpk group describe abaxus-sink`).
 
 ## 6. What this does not do yet

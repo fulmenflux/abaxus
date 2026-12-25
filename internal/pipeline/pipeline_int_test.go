@@ -5,6 +5,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"sync"
@@ -240,6 +241,77 @@ func TestPipeline(t *testing.T) {
 				`SELECT count(*) FROM ingest_anomalies WHERE project_id=$1 AND kind='payload_conflict'`, r.proj).Scan(&anomalies))
 			return anomalies == 5
 		})
+		require.Zero(t, sink.Stats().Dead)
+	})
+
+	t.Run("a raw log holding both record formats is read as one (rolling upgrade)", func(t *testing.T) {
+		r := newRig(t, e, 2)
+		_, sink, stop := r.start()
+		defer stop()
+
+		binCfg := r.cfg
+		binCfg.RecordFormat = RecordFormatBinary
+		gwBin := NewGateway(binCfg, r.topics)
+		defer func() { _ = gwBin.Close() }()
+
+		// Pairs with the same content under different ids: "j<i>" from the old
+		// JSON writer, "b<i>" from the binary one. Each event is also sent again
+		// by the other writer, as a producer retrying through an upgraded
+		// gateway would.
+		const n = 200
+		received := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+		var viaJSON, viaBinary []domain.Event
+		for i := range n {
+			ev := r.event("", fmt.Sprintf("c%d", i%7), 0, "")
+			ev.Data.Value = decimal.RequireFromString(fmt.Sprintf("%d.250", i))
+			ev.Data.SubscriptionID = "sub_1"
+			ev.Data.Properties = json.RawMessage(fmt.Sprintf(`{"region": "eu", "n": %d, "name": "Zoë"}`, i))
+			ev.Time = received.Add(-time.Duration(i) * time.Second).In(time.FixedZone("", 3600))
+			ev.ReceivedAt = received
+			j, b := ev, ev
+			j.ID, j.PayloadHash = fmt.Sprintf("j%d", i), fmt.Sprintf("h%d", i)
+			b.ID, b.PayloadHash, b.Seq = fmt.Sprintf("b%d", i), fmt.Sprintf("h%d", i), idgen.NewULID()
+			viaJSON, viaBinary = append(viaJSON, j), append(viaBinary, b)
+		}
+		ctx := context.Background()
+		require.NoError(t, r.gw.Publish(ctx, viaJSON))
+		require.NoError(t, gwBin.Publish(ctx, viaBinary))
+		require.NoError(t, gwBin.Publish(ctx, viaJSON))
+		require.NoError(t, r.gw.Publish(ctx, viaBinary))
+		// A conflicting copy in binary of an identity first written as JSON.
+		conflict := viaJSON[0]
+		conflict.PayloadHash = "different"
+		require.NoError(t, gwBin.Publish(ctx, []domain.Event{conflict}))
+
+		events, aggEvents, _ := r.settle(2 * n)
+		require.EqualValues(t, 2*n, events, "each identity counted once across formats")
+		require.EqualValues(t, 2*n, aggEvents)
+
+		// Every pair is stored identically.
+		var differing int
+		require.NoError(t, e.db.QueryRow(ctx, `
+			SELECT count(*) FROM events j JOIN events b
+			  ON b.project_id = j.project_id AND b.id = 'b' || substr(j.id, 2)
+			 WHERE j.project_id = $1 AND j.id LIKE 'j%'
+			   AND (j.specversion, j.type, j.subject, j.subscription_id, j.value, j.event_time, j.received_at, j.properties)
+			       IS DISTINCT FROM
+			       (b.specversion, b.type, b.subject, b.subscription_id, b.value, b.event_time, b.received_at, b.properties)`,
+			r.proj).Scan(&differing))
+		require.Zero(t, differing)
+		var pairs int
+		require.NoError(t, e.db.QueryRow(ctx, `SELECT count(*) FROM events WHERE project_id = $1 AND id LIKE 'b%'
+			AND value = 7.25 AND properties = '{"n": 7, "name": "Zoë", "region": "eu"}'::jsonb`, r.proj).Scan(&pairs))
+		require.Equal(t, 1, pairs, "binary record stored with its value and properties")
+
+		// The anomaly names the event and carries its JSON, though it came as binary.
+		var eventID, payload string
+		eventually(t, 30*time.Second, "conflict recorded", func() bool {
+			err := e.db.QueryRow(ctx, `SELECT event_id, payload::text FROM ingest_anomalies
+				WHERE project_id = $1 AND kind = 'payload_conflict'`, r.proj).Scan(&eventID, &payload)
+			return err == nil
+		})
+		require.Equal(t, "j0", eventID)
+		require.Contains(t, payload, `"id": "j0"`)
 		require.Zero(t, sink.Stats().Dead)
 	})
 

@@ -46,13 +46,16 @@ func startRedpanda(t *testing.T, ctx context.Context) string {
 }
 
 // startLogPipeline wires the gateway into app and runs the dedup stage and the
-// sink in the background until ctx ends.
+// sink in the background until ctx ends. The gateway writes binary records, so
+// the guarantee suite covers that format end to end; the JSON format and a log
+// holding both are covered by internal/pipeline's integration test.
 func startLogPipeline(t *testing.T, ctx context.Context, app *container.App, pool *pgxpool.Pool, store *eventstore.PostgresStore, brokers string) {
 	t.Helper()
 	pc := config.PipelineConfig{
 		Brokers: brokers, TopicPrefix: "guarantees", Partitions: 4, Replication: 1,
 		DataDir: t.TempDir(), SinkWorkers: 2, KeyStoreNoSync: true,
-		Roles: []string{config.RoleGateway, config.RoleDedup, config.RoleSink},
+		Roles:        []string{config.RoleGateway, config.RoleDedup, config.RoleSink},
+		RecordFormat: pipeline.RecordFormatBinary,
 	}
 	app.Cfg.Events.Pipeline = pc
 	topics, err := pipeline.EnsureTopics(ctx, pc)
