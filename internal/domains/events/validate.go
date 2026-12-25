@@ -3,7 +3,6 @@ package events
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
@@ -90,32 +89,18 @@ func validateInput(input domain.EventInput, projectID string, now time.Time) (*d
 // retry with a new timestamp must be a duplicate, not a conflict. Properties
 // are canonicalised so key order cannot cause a false conflict.
 func payloadHash(in domain.EventInput) string {
-	h := sha256.New()
-	write := func(s string) {
-		_, _ = h.Write([]byte(s))
-		_, _ = h.Write([]byte{0})
-	}
-	write(in.Type)
-	write(in.Subject)
-	write(in.Data.SubscriptionID)
-	write(in.Data.Value.String())
-	write(canonicalJSON(in.Data.Properties))
-	return hex.EncodeToString(h.Sum(nil)[:16])
-}
-
-func canonicalJSON(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return string(raw)
-	}
-	b, err := json.Marshal(v) // map keys are emitted sorted
-	if err != nil {
-		return string(raw)
-	}
-	return string(b)
+	// The hashed bytes are each field followed by a zero byte, in this order.
+	// They are built in one buffer (on the stack for typical events) and hashed
+	// once, instead of through a hash.Hash with a write per field.
+	var stack [512]byte
+	b := stack[:0]
+	b = append(append(b, in.Type...), 0)
+	b = append(append(b, in.Subject...), 0)
+	b = append(append(b, in.Data.SubscriptionID...), 0)
+	b = append(append(b, in.Data.Value.String()...), 0)
+	b = append(appendCanonicalJSON(b, in.Data.Properties), 0)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
 }
 
 // PayloadHashOf is the content fingerprint of a stored event, computed the
