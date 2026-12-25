@@ -36,9 +36,10 @@ func New(app *container.App) *Handler {
 // Ingest handles POST /v1/events.
 func (h *Handler) Ingest(c *fiber.Ctx) error {
 	var input domain.EventInput
-	if !apperr.ReadJSON(c, &input) {
+	if !apperr.ReadJSONFast(c, &input) {
 		return nil
 	}
+	detachInput(&input)
 	eventID, ingestStatus, err := h.svc.Ingest(c.UserContext(), input)
 	if err != nil {
 		if apiErr, ok := err.(*domain.APIError); ok {
@@ -70,7 +71,7 @@ type ingestResponse struct {
 // IngestBatch handles POST /v1/events/batch.
 func (h *Handler) IngestBatch(c *fiber.Ctx) error {
 	var batch domain.BatchEventInput
-	if !apperr.ReadJSON(c, &batch) {
+	if !apperr.ReadJSONFast(c, &batch) {
 		return nil
 	}
 	if len(batch.Events) == 0 {
@@ -81,6 +82,7 @@ func (h *Handler) IngestBatch(c *fiber.Ctx) error {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
 			fmt.Sprintf("Batch exceeds max size of %d events", h.maxBatchSize), "events")
 	}
+	detachInputs(batch.Events)
 	results, _ := h.svc.IngestBatch(c.UserContext(), batch.Events)
 	return apperr.WriteJSON(c, fiber.StatusMultiStatus, domain.BatchResponse{Results: results})
 }
@@ -88,13 +90,14 @@ func (h *Handler) IngestBatch(c *fiber.Ctx) error {
 // Backfill handles POST /v1/events/backfill — inserts directly, bypassing the queue.
 func (h *Handler) Backfill(c *fiber.Ctx) error {
 	var batch domain.BatchEventInput
-	if !apperr.ReadJSON(c, &batch) {
+	if !apperr.ReadJSONFast(c, &batch) {
 		return nil
 	}
 	if len(batch.Events) == 0 {
 		return apperr.WriteError(c, fiber.StatusBadRequest, "VALIDATION_ERROR",
 			"events array is empty", "events")
 	}
+	detachInputs(batch.Events)
 	results, _ := h.svc.Backfill(c.UserContext(), batch.Events)
 	return apperr.WriteJSON(c, fiber.StatusMultiStatus, domain.BatchResponse{Results: results})
 }
