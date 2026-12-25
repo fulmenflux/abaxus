@@ -577,17 +577,20 @@ DROP INDEX IF EXISTS idx_events_properties_gin;
 -- by partitioning, so a fresh install had no (subject, type, event_time) index
 -- until its second start).
 --
---   idx_events_subject_type  the exact-usage query WHERE subject AND type AND
---                            event_time range, used by invoicing and verify.
---                            Measured at 5M events: 4 ms with it, 144 ms
---                            without (a scan that grows with the whole table).
+--   idx_events_usage         the exact-usage query WHERE subject AND type AND
+--                            project_id AND event_time range, used by invoicing
+--                            and verify. Built online, outside this script
+--                            (online.go), because an index on a partitioned
+--                            table built here would block ingest for the whole
+--                            build. It replaced idx_events_subject_type
+--                            (subject, type, event_time), which online.go drops
+--                            once the new index is valid.
 --   dropped: idx_events_project (project_id, subject, type, event_time) is
 --            covered by idx_events_subject_type for every query the code runs
 --            (project is a cheap filter on one customer's rows), and
 --            idx_events_time / idx_events_subscription serve no hot query.
 --            Fewer indexes is faster ingest: dropping idx_events_project alone
 --            raised batch ingest 7-10% in bench/README.md.
-CREATE INDEX IF NOT EXISTS idx_events_subject_type ON events (subject, type, event_time);
 
 -- ADR-020 (knowledge/05): binary keys. key_hash and payload_hash were hex text
 -- (64 and 32 bytes plus headers); they become the first 16 bytes of the same
@@ -828,8 +831,19 @@ CREATE INDEX IF NOT EXISTS idx_payment_methods_project_customer ON payment_metho
 DROP INDEX IF EXISTS idx_usage_agg_project;
 `
 
-// Run executes all DDL migrations idempotently.
+// Run executes all DDL migrations idempotently, then the online index builds
+// (BuildIndexes), and returns when both are done.
 func Run(ctx context.Context, pool *pgxpool.Pool) error {
+	if err := RunSchema(ctx, pool); err != nil {
+		return err
+	}
+	return BuildIndexes(ctx, pool)
+}
+
+// RunSchema executes the DDL migration script idempotently, without the online
+// index builds. The server runs those in the background (BuildIndexes) so a
+// long build on a large database does not hold up its start.
+func RunSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	_, err := pool.Exec(ctx, migrationSQL)
 	return err
 }

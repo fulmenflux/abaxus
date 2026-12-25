@@ -80,8 +80,25 @@ func main() {
 	prometheus.MustRegister(pgdb.NewStatsCollector(pool))
 
 	// ── Migrations ────────────────────────────────────────────────────────────
-	if err := migrations.Run(ctx, pool); err != nil {
-		logger.Fatal().Err(err).Msg("migration failed")
+	// --migrate-only (the Helm pre-upgrade Job) waits for the online index
+	// builds too; a normal start runs them in the background, so a long build
+	// on a large database does not hold up readiness. Queries use the old
+	// index until the new one is valid.
+	if *migrateOnly {
+		if err := migrations.Run(ctx, pool); err != nil {
+			logger.Fatal().Err(err).Msg("migration failed")
+		}
+	} else {
+		if err := migrations.RunSchema(ctx, pool); err != nil {
+			logger.Fatal().Err(err).Msg("migration failed")
+		}
+		go func() {
+			if err := migrations.BuildIndexes(ctx, pool); err != nil && ctx.Err() == nil {
+				logger.Error().Err(err).Msg("online index build failed; retried at the next start")
+				return
+			}
+			logger.Info().Msg("online index builds done")
+		}()
 	}
 	logger.Info().Msg("database migrations applied")
 
