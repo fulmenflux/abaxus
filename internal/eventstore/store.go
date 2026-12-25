@@ -5,7 +5,7 @@
 //
 // Implementations:
 //   - PostgresStore  — standard PostgreSQL (pgxpool)
-//   - TimescaleStore — TimescaleDB-optimised queries (time_bucket, continuous aggregates)
+//   - TimescaleStore — PostgresStore with time_bucket() histograms (same schema, no hypertable)
 //   - ClickhouseStore — ClickHouse via database/sql
 package eventstore
 

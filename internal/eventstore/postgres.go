@@ -147,13 +147,19 @@ func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.
 
 func (s *PostgresStore) Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error) {
 	// Granularity is pre-validated by the service layer — safe to interpolate.
-	q := fmt.Sprintf(`
-		SELECT date_trunc('%s', event_time) AS bucket,
-		       COUNT(*)                     AS count,
-		       COALESCE(SUM(value), 0)      AS total_value
+	return histogram(ctx, s.db, fmt.Sprintf(`date_trunc('%s', event_time)`, f.Granularity), f)
+}
+
+// histogram counts and sums events per bucket; bucketExpr is the SQL that
+// maps event_time to the start of its bucket.
+func histogram(ctx context.Context, db *pgxpool.Pool, bucketExpr string, f HistogramFilter) ([]domain.HistogramBucket, error) {
+	q := `
+		SELECT ` + bucketExpr + ` AS bucket,
+		       COUNT(*)                AS count,
+		       COALESCE(SUM(value), 0) AS total_value
 		FROM events
 		WHERE event_time >= $1 AND event_time < $2
-	`, f.Granularity)
+	`
 	args := []any{f.From, f.To}
 	if f.CustomerID != "" {
 		q += fmt.Sprintf(` AND subject = $%d`, len(args)+1)
@@ -173,7 +179,7 @@ func (s *PostgresStore) Histogram(ctx context.Context, f HistogramFilter) ([]dom
 	}
 	q += ` GROUP BY bucket ORDER BY bucket ASC`
 
-	rows, err := s.db.Query(ctx, q, args...)
+	rows, err := db.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

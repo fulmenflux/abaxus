@@ -417,11 +417,6 @@ func (s *PostgresStore) WriteBatch(ctx context.Context, tx pgx.Tx, evts []domain
 	return writeBatch(ctx, tx, evts, mode)
 }
 
-// WriteBatch implements BatchWriter. TimescaleDB accepts the same SQL.
-func (s *TimescaleStore) WriteBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteMode) (WriteResult, error) {
-	return writeBatch(ctx, tx, evts, mode)
-}
-
 // LookupKeys implements KeyLookup with one query for the whole set.
 func lookupKeys(ctx context.Context, q interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
@@ -462,11 +457,6 @@ func lookupKeys(ctx context.Context, q interface {
 
 // LookupKeys implements KeyLookup.
 func (s *PostgresStore) LookupKeys(ctx context.Context, refs []KeyRef) (map[KeyRef]KeyInfo, error) {
-	return lookupKeys(ctx, s.db, refs)
-}
-
-// LookupKeys implements KeyLookup.
-func (s *TimescaleStore) LookupKeys(ctx context.Context, refs []KeyRef) (map[KeyRef]KeyInfo, error) {
 	return lookupKeys(ctx, s.db, refs)
 }
 
