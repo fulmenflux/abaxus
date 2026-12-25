@@ -54,24 +54,47 @@ func (m *Middleware) RequestID(c *fiber.Ctx) error {
 }
 
 // Logging emits a structured access log entry after each request.
+//
+// The metric is labelled with the route pattern (/v1/customers/:id), not the
+// request path, so the number of series is bounded by the number of routes:
+// with raw paths every customer id and every scanner probe made a new series
+// (audit M-01). A path that matches no route is labelled "unmatched".
 func (m *Middleware) Logging(c *fiber.Ctx) error {
 	start := time.Now()
 	err := c.Next()
 	dur := time.Since(start)
 
+	// A returned error is turned into the response by the error handler after
+	// this middleware, so the status is taken from the error.
+	status := c.Response().StatusCode()
+	var fe *fiber.Error
+	if errors.As(err, &fe) {
+		status = fe.Code
+	} else if err != nil {
+		status = fiber.StatusInternalServerError
+	}
+
 	m.log.Info().
 		Str("method", c.Method()).
 		Str("path", c.Path()).
-		Int("status", c.Response().StatusCode()).
+		Int("status", status).
 		Dur("duration", dur).
 		Str("request_id", apperr.RequestID(c)).
 		Msg("request")
 
 	m.metrics.APIDuration.
-		WithLabelValues(c.Path(), c.Method(), strconv.Itoa(c.Response().StatusCode())).
+		WithLabelValues(routeLabel(c, fe), c.Method(), strconv.Itoa(status)).
 		Observe(dur.Seconds())
 
 	return err
+}
+
+// routeLabel is the metric label of the request's route.
+func routeLabel(c *fiber.Ctx, fe *fiber.Error) string {
+	if fe != nil && fe.Code == fiber.StatusNotFound && c.Route().Path == "/" {
+		return "unmatched" // fiber's router found no route; Route() is this middleware's
+	}
+	return c.Route().Path
 }
 
 // Auth validates the Bearer token. The master key bypasses the DB lookup and
