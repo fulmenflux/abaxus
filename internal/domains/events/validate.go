@@ -17,29 +17,30 @@ var maxEventValue = decimal.New(1, 10)
 
 // validateInput parses and validates a CloudEvents envelope and returns a
 // ready-to-store Event. It performs no I/O. projectID comes from the
-// authenticated API key.
+// authenticated API key. The event is returned by value: callers append it to
+// a presized slice, so it is never allocated on its own.
 //
 // The idempotency identity is (project, source, id). A missing source becomes
 // domain.DefaultEventSource, never the name of the endpoint, so the same event
 // sent through any channel is one event.
-func validateInput(input domain.EventInput, projectID string, now time.Time) (*domain.Event, *domain.APIError) {
+func validateInput(input domain.EventInput, projectID string, now time.Time) (domain.Event, *domain.APIError) {
 	if input.Subject == "" {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR", Message: "subject is required", Field: "subject"}
+		return domain.Event{}, &domain.APIError{Code: "VALIDATION_ERROR", Message: "subject is required", Field: "subject"}
 	}
 	if input.Type == "" {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR", Message: "type is required", Field: "type"}
+		return domain.Event{}, &domain.APIError{Code: "VALIDATION_ERROR", Message: "type is required", Field: "type"}
 	}
 	if input.ID == "" {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR", Message: "id is required", Field: "id"}
+		return domain.Event{}, &domain.APIError{Code: "VALIDATION_ERROR", Message: "id is required", Field: "id"}
 	}
 	if len(input.Source) > maxSourceLen {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR", Message: "source is too long", Field: "source"}
+		return domain.Event{}, &domain.APIError{Code: "VALIDATION_ERROR", Message: "source is too long", Field: "source"}
 	}
 
 	// events.value is DECIMAL(20,10). Reject out-of-range values here: left to
 	// the database they would fail a whole group-commit transaction.
 	if input.Data.Value.Abs().GreaterThanOrEqual(maxEventValue) {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR",
+		return domain.Event{}, &domain.APIError{Code: "VALIDATION_ERROR",
 			Message: "data.value is out of range (must be below 10000000000)", Field: "data.value"}
 	}
 
@@ -47,7 +48,7 @@ func validateInput(input domain.EventInput, projectID string, now time.Time) (*d
 	if specVersion == "" {
 		specVersion = "1.0"
 	} else if specVersion != "1.0" {
-		return nil, &domain.APIError{Code: "VALIDATION_ERROR", Message: "specversion must be 1.0", Field: "specversion"}
+		return domain.Event{}, &domain.APIError{Code: "VALIDATION_ERROR", Message: "specversion must be 1.0", Field: "specversion"}
 	}
 
 	source := input.Source
@@ -62,13 +63,13 @@ func validateInput(input domain.EventInput, projectID string, now time.Time) (*d
 		if err != nil {
 			ts, err = time.Parse(time.RFC3339Nano, input.Time)
 			if err != nil {
-				return nil, &domain.APIError{Code: "VALIDATION_ERROR", Message: "time must be ISO8601", Field: "time"}
+				return domain.Event{}, &domain.APIError{Code: "VALIDATION_ERROR", Message: "time must be ISO8601", Field: "time"}
 			}
 		}
 		ts = ts.UTC()
 	}
 
-	return &domain.Event{
+	return domain.Event{
 		Seq:         idgen.NewULID(),
 		ID:          input.ID,
 		Source:      source,

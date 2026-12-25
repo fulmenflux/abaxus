@@ -150,7 +150,7 @@ func (s *TimescaleStore) ListEvents(ctx context.Context, f ListFilter) ([]domain
 	}
 	defer rows.Close()
 
-	var evts []domain.Event
+	evts := make([]domain.Event, 0, max(f.Limit+1, 0))
 	for rows.Next() {
 		var ev domain.Event
 		if err := rows.Scan(&ev.Seq, &ev.ID, &ev.Source, &ev.SpecVersion, &ev.Type, &ev.Subject,

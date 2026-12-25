@@ -65,10 +65,16 @@ func BenchmarkArgBuild1000(b *testing.B) {
 	}
 }
 
+// keySink keeps the results alive, as writeBatch does by storing them in the
+// statement arguments; a discarded result lets the compiler keep everything on
+// the stack and hides the allocation real callers pay.
+var keySink [][]byte
+
 func BenchmarkKeyBytes(b *testing.B) {
+	keySink = make([][]byte, 1024)
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_ = keyBytes("svc", "evt-12345")
+		keySink[i&1023] = keyBytes("svc", "evt-12345")
 	}
 }
 

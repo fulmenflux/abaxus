@@ -46,16 +46,25 @@ func (h *Handler) Ingest(c *fiber.Ctx) error {
 		}
 		return apperr.WriteError(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error(), "")
 	}
-	var result map[string]any
+	result := ingestResponse{EventID: eventID}
 	switch ingestStatus {
 	case StatusIdempotent:
-		result = map[string]any{"event_id": eventID, "idempotent": true}
+		result.Idempotent = true
 	case StatusQuarantined:
-		result = map[string]any{"event_id": eventID, "status": "quarantined"}
+		result.Status = "quarantined"
 	default:
-		result = map[string]any{"event_id": eventID, "status": "accepted"}
+		result.Status = "accepted"
 	}
 	return apperr.WriteJSON(c, fiber.StatusAccepted, result)
+}
+
+// ingestResponse is the body of a single-event answer. The fields are in the
+// order a map would have been encoded (sorted keys) and the empty ones are
+// omitted, so the bytes are the same as the map this replaced.
+type ingestResponse struct {
+	EventID    string `json:"event_id"`
+	Idempotent bool   `json:"idempotent,omitempty"`
+	Status     string `json:"status,omitempty"`
 }
 
 // IngestBatch handles POST /v1/events/batch.
