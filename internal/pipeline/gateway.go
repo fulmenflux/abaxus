@@ -3,7 +3,6 @@ package pipeline
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/abaxus/abaxus-api/internal/config"
@@ -15,12 +14,14 @@ import (
 // Gateway writes validated events to the raw log. It holds no state about
 // events and touches no database: any number of gateways can run side by side.
 type Gateway struct {
-	raw *kafka.Writer
+	raw    *kafka.Writer
+	format string
 }
 
-// NewGateway returns a gateway for the configured raw topic.
+// NewGateway returns a gateway for the configured raw topic. It writes records
+// in cfg.RecordFormat; every reader accepts both formats.
 func NewGateway(cfg config.PipelineConfig, t Topics) *Gateway {
-	return &Gateway{raw: newWriter(cfg.Brokers, t.Raw)}
+	return &Gateway{raw: newWriter(cfg.Brokers, t.Raw), format: cfg.RecordFormat}
 }
 
 // Close releases the producer.
@@ -46,7 +47,7 @@ func (g *Gateway) Publish(ctx context.Context, evts []domain.Event) error {
 	}
 	msgs := make([]kafka.Message, len(evts))
 	for i := range evts {
-		m, err := RawMessage(&evts[i])
+		m, err := RawMessage(&evts[i], g.format)
 		if err != nil {
 			return err
 		}
@@ -64,9 +65,10 @@ const (
 )
 
 // RawMessage is the raw-log record of an event: key (project, identity),
-// headers (content hash, customer) and the event as JSON.
-func RawMessage(e *domain.Event) (kafka.Message, error) {
-	v, err := json.Marshal(e)
+// headers (content hash, customer) and the event in the given record format
+// (RecordFormatJSON when empty).
+func RawMessage(e *domain.Event, format string) (kafka.Message, error) {
+	v, err := EncodeRecord(e, format)
 	if err != nil {
 		return kafka.Message{}, fmt.Errorf("encode event %q: %w", e.ID, err)
 	}

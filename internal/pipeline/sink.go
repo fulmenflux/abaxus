@@ -189,7 +189,7 @@ func (s *Sink) writeEvents(ctx context.Context, msgs []kafka.Message) error {
 	src := make([]kafka.Message, 0, len(msgs))
 	for _, m := range msgs {
 		var e domain.Event
-		if err := json.Unmarshal(m.Value, &e); err != nil {
+		if err := DecodeRecord(m.Value, &e); err != nil {
 			if err := s.park(ctx, m, "undecodable: "+err.Error()); err != nil {
 				return err
 			}
@@ -249,11 +249,14 @@ func (s *Sink) writeTx(ctx context.Context, evts []domain.Event) (eventstore.Wri
 }
 
 // park writes a record to the dead topic. It returns an error when that fails,
-// so the record is never dropped.
+// so the record is never dropped. A binary record is parked as JSON, so the
+// dead topic is always readable and can be fixed and republished by hand; one
+// that cannot be decoded is parked as it came.
 func (s *Sink) park(ctx context.Context, m kafka.Message, reason string) error {
 	s.deadN.Add(1)
+	v, _ := RecordJSON(m.Value)
 	return s.dead.WriteMessages(ctx, kafka.Message{
-		Key: m.Key, Value: m.Value,
+		Key: m.Key, Value: v,
 		Headers: []kafka.Header{{Key: "reason", Value: []byte(reason)}},
 	})
 }

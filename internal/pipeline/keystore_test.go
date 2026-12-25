@@ -53,7 +53,7 @@ func TestKeyStoreCommitsKeysAndOffsetTogether(t *testing.T) {
 
 func evMsg(t *testing.T, project, id, hash string) kafka.Message {
 	t.Helper()
-	m, err := RawMessage(&domain.Event{ID: id, Source: "src", ProjectID: project, Subject: "cust", Type: "m", PayloadHash: hash})
+	m, err := RawMessage(&domain.Event{ID: id, Source: "src", ProjectID: project, Subject: "cust", Type: "m", PayloadHash: hash}, RecordFormatJSON)
 	require.NoError(t, err)
 	return m
 }

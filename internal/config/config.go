@@ -261,6 +261,11 @@ type PipelineConfig struct {
 	CacheMB int `yaml:"cache_mb"`
 	// KeyStoreNoSync skips the fsync of key-store commits. Never in production.
 	KeyStoreNoSync bool `yaml:"keystore_no_sync"`
+	// RecordFormat is the format the gateway writes to the raw log: "json"
+	// (default) or "binary". Every role reads both, so switch it to binary
+	// only once every process runs a version that reads binary records, and
+	// back to json before downgrading to one that does not.
+	RecordFormat string `yaml:"record_format"`
 }
 
 // Has reports whether the process runs role.
@@ -466,6 +471,11 @@ func validate(cfg *Config) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("missing required configuration: %s", strings.Join(missing, ", "))
+	}
+	switch cfg.Events.Pipeline.RecordFormat {
+	case "", "json", "binary":
+	default:
+		return fmt.Errorf("events.pipeline.record_format / PIPELINE_RECORD_FORMAT: %q is not json or binary", cfg.Events.Pipeline.RecordFormat)
 	}
 	return nil
 }

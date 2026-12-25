@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/config"
+	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/rs/zerolog"
 	"github.com/segmentio/kafka-go"
 )
@@ -284,13 +285,11 @@ func (s *Stage) decide(batch []kafka.Message) (decisions, error) {
 				d.conflicts++
 				a := Anomaly{Kind: KindPayloadConflict, ProjectID: project,
 					ExistingHash: existing, IncomingHash: hash, Payload: rawJSON(m.Value)}
-				// Conflicts are rare: parse the event only to name it.
-				var id struct {
-					ID     string `json:"id"`
-					Source string `json:"source"`
+				// Conflicts are rare: decode the event only to name it.
+				var ev domain.Event
+				if DecodeRecord(m.Value, &ev) == nil {
+					a.EventID, a.Source = ev.ID, ev.Source
 				}
-				_ = json.Unmarshal(m.Value, &id)
-				a.EventID, a.Source = id.ID, id.Source
 				d.anomalies = append(d.anomalies, anomalyMsg(a, m.Key))
 			} else {
 				d.dups++
@@ -317,9 +316,11 @@ func anomalyMsg(a Anomaly, key []byte) kafka.Message {
 	return kafka.Message{Key: key, Value: v}
 }
 
-// rawJSON returns b when it is valid JSON, otherwise a JSON string holding it,
-// so the anomaly record stays valid JSON whatever the producer sent.
+// rawJSON returns the record as JSON (a binary record is re-encoded) when it
+// is valid JSON, otherwise a JSON string holding it, so the anomaly record
+// stays valid JSON whatever the producer sent.
 func rawJSON(b []byte) json.RawMessage {
+	b, _ = RecordJSON(b)
 	if json.Valid(b) {
 		return b
 	}
