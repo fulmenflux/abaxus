@@ -688,6 +688,104 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_wallet_ledger_reference
     ON wallet_ledger (project_id, customer_id, reference) WHERE reference IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_wallet_ledger_customer ON wallet_ledger (project_id, customer_id, id DESC);
 
+-- The running balance of each wallet, kept by a trigger on the ledger so
+-- every writer (the wallets service, the portability import, a correction
+-- typed in psql) keeps it right. A balance read is then one primary-key
+-- lookup instead of a sum over the customer's whole ledger. The ledger stays
+-- the source of truth: currency is the greatest currency in the ledger and
+-- entries its row count, exactly what the sum query returned, and a row
+-- exists only while the wallet has entries.
+CREATE TABLE IF NOT EXISTS wallet_balances (
+    project_id  TEXT    NOT NULL,
+    customer_id TEXT    NOT NULL,
+    balance     NUMERIC NOT NULL,
+    currency    TEXT    NOT NULL,
+    entries     BIGINT  NOT NULL,
+    PRIMARY KEY (project_id, customer_id)
+);
+
+-- The triggers are per statement, with transition tables: a row trigger
+-- would update the same balance row once per ledger row, and many updates of
+-- one row inside one transaction grow its version chain, which makes a bulk
+-- load quadratic. Rows are applied in key order so two statements touching
+-- the same wallets lock them in the same order.
+CREATE OR REPLACE FUNCTION wallet_ledger_added() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO wallet_balances AS b (project_id, customer_id, balance, currency, entries)
+    SELECT project_id, customer_id, sum(amount), max(currency), count(*)
+      FROM added GROUP BY project_id, customer_id ORDER BY project_id, customer_id
+    ON CONFLICT (project_id, customer_id) DO UPDATE
+       SET balance  = b.balance + EXCLUDED.balance,
+           currency = GREATEST(b.currency, EXCLUDED.currency),
+           entries  = b.entries + EXCLUDED.entries;
+    RETURN NULL;
+END $$;
+
+-- Updates and deletes are not part of the append-only ledger's design, but an
+-- operator might make one: the wallets they touch are recomputed from the
+-- ledger.
+CREATE OR REPLACE FUNCTION wallet_balance_recompute(keys TEXT[][]) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM wallet_balances b
+     USING unnest(keys[:][1:1], keys[:][2:2]) AS k(p, c)
+     WHERE b.project_id = k.p AND b.customer_id = k.c;
+    INSERT INTO wallet_balances (project_id, customer_id, balance, currency, entries)
+    SELECT l.project_id, l.customer_id, sum(l.amount), max(l.currency), count(*)
+      FROM wallet_ledger l
+      JOIN unnest(keys[:][1:1], keys[:][2:2]) AS k(p, c) ON l.project_id = k.p AND l.customer_id = k.c
+     GROUP BY l.project_id, l.customer_id
+     ORDER BY l.project_id, l.customer_id;
+END $$;
+
+CREATE OR REPLACE FUNCTION wallet_ledger_changed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM wallet_balance_recompute(ARRAY(
+        SELECT ARRAY[project_id, customer_id] FROM (
+            SELECT project_id, customer_id FROM removed
+            UNION
+            SELECT project_id, customer_id FROM added) k
+         ORDER BY 1));
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION wallet_ledger_removed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM wallet_balance_recompute(ARRAY(
+        SELECT DISTINCT ARRAY[project_id, customer_id] FROM removed ORDER BY 1));
+    RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION wallet_ledger_truncated() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM wallet_balances;
+    RETURN NULL;
+END $$;
+
+-- Installed once, together with the backfill. The lock keeps ledger writes
+-- out between the backfill and the triggers, so none is missed or counted
+-- twice; it is held only for the length of this migration.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                    WHERE tgrelid = 'wallet_ledger'::regclass AND tgname = 'wallet_ledger_added') THEN
+        LOCK TABLE wallet_ledger IN SHARE ROW EXCLUSIVE MODE;
+        DROP TRIGGER IF EXISTS wallet_ledger_changed   ON wallet_ledger;
+        DROP TRIGGER IF EXISTS wallet_ledger_removed   ON wallet_ledger;
+        DROP TRIGGER IF EXISTS wallet_ledger_truncated ON wallet_ledger;
+        DELETE FROM wallet_balances;
+        INSERT INTO wallet_balances (project_id, customer_id, balance, currency, entries)
+        SELECT project_id, customer_id, sum(amount), max(currency), count(*)
+          FROM wallet_ledger GROUP BY project_id, customer_id;
+        CREATE TRIGGER wallet_ledger_added AFTER INSERT ON wallet_ledger
+            REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION wallet_ledger_added();
+        CREATE TRIGGER wallet_ledger_changed AFTER UPDATE ON wallet_ledger
+            REFERENCING OLD TABLE AS removed NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION wallet_ledger_changed();
+        CREATE TRIGGER wallet_ledger_removed AFTER DELETE ON wallet_ledger
+            REFERENCING OLD TABLE AS removed FOR EACH STATEMENT EXECUTE FUNCTION wallet_ledger_removed();
+        CREATE TRIGGER wallet_ledger_truncated AFTER TRUNCATE ON wallet_ledger
+            FOR EACH STATEMENT EXECUTE FUNCTION wallet_ledger_truncated();
+    END IF;
+END $$;
+
 -- ── SQL connector (knowledge/02, S5) ─────────────────────────────────────────
 -- A saved query against another database, polled on an interval. The
 -- connection string is stored encrypted. cursor_value is the position of the
