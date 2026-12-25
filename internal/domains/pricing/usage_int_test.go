@@ -188,3 +188,52 @@ func TestBatchedUsagePricesLikeTheChargeLoop(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, f.Lines, len(plan.Charges))
 }
+
+// TestComputeRefusesUnreadUsage: when the usage of a charge cannot be read,
+// Compute returns an error and stores nothing. It priced the charge as zero
+// and stored that result under the idempotency key before.
+func TestComputeRefusesUnreadUsage(t *testing.T) {
+	db, _ := startPostgres(t)
+	ctx := context.Background()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		_, err := db.Exec(ctx, sql, args...)
+		require.NoError(t, err)
+	}
+	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	exec(`INSERT INTO metrics (key, display_name, aggregation_type) VALUES ('m','m','sum')`)
+	def := `{"charges":[{"key":"use","metric_key":"m","model":"per_unit","properties":{"unit_amount":"2"}}]}`
+	exec(`INSERT INTO price_plans (id, version, definition) VALUES ('p','v1',$1)`, def)
+	exec(`INSERT INTO subscriptions (id, customer_id, plan_id, plan_version, start_date, billing_anchor) VALUES ('s','c','p','v1',$1,1)`, start)
+	exec(`INSERT INTO events (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at)
+		VALUES ('q1','e1','src','1.0','m','c','s',5,$1,$1)`, start.Add(time.Hour))
+
+	// A role that can read everything pricing reads except events: only the
+	// aggregate fails.
+	exec(`CREATE ROLE pricing_no_events LOGIN PASSWORD 'x'`)
+	exec(`GRANT USAGE ON SCHEMA public TO pricing_no_events`)
+	exec(`GRANT SELECT ON subscriptions, price_plans, metrics, calculations TO pricing_no_events`)
+	exec(`GRANT INSERT ON calculations TO pricing_no_events`)
+	cfg := db.Config().Copy()
+	cfg.ConnConfig.User, cfg.ConnConfig.Password = "pricing_no_events", "x"
+	cfg.ConnConfig.Tracer = nil
+	limited, err := pgxpool.NewWithConfig(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(limited.Close)
+
+	req := domain.CalculateRequest{SubscriptionID: "s", IdempotencyKey: "calc-1",
+		PeriodStart: start.Format(time.RFC3339), PeriodEnd: start.AddDate(0, 1, 0).Format(time.RFC3339)}
+	_, err = Compute(ctx, limited, req)
+	var ue *UsageError
+	require.ErrorAs(t, err, &ue)
+	require.Equal(t, "m", ue.Metric)
+	require.Equal(t, "failed to read usage of m", err.Error(), "no database detail in the message")
+	var stored int
+	require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM calculations WHERE idempotency_key = 'calc-1'`).Scan(&stored))
+	require.Zero(t, stored, "nothing stored under the idempotency key")
+
+	// With access, the same request prices the usage.
+	got, err := Compute(ctx, db, req)
+	require.NoError(t, err)
+	require.Equal(t, "10", got.TotalAmount.String())
+}

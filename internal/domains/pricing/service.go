@@ -96,7 +96,14 @@ func Compute(ctx context.Context, db *pgxpool.Pool, req domain.CalculateRequest)
 
 		var usageVal decimal.Decimal
 		if charge.Model != "flat_fee" {
-			usageVal = usage[charge.MetricKey].value
+			u := usage[charge.MetricKey]
+			if u.err != nil {
+				// Never price unread usage as zero: the result would be stored
+				// under the idempotency key and invoiced, and a retry would
+				// return it again.
+				return nil, &UsageError{Metric: charge.MetricKey, Err: u.err}
+			}
+			usageVal = u.value
 		}
 
 		li, err := calculateCharge(charge, usageVal)

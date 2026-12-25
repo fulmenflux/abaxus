@@ -12,6 +12,17 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// UsageError reports that the usage of a metric could not be read, so the
+// charges that price it cannot be computed. Its message names the metric but
+// not the database error, which Unwrap returns.
+type UsageError struct {
+	Metric string
+	Err    error
+}
+
+func (e *UsageError) Error() string { return "failed to read usage of " + e.Metric }
+func (e *UsageError) Unwrap() error { return e.Err }
+
 // metricUsage is the usage of one metric over a subscription's period.
 type metricUsage struct {
 	aggType string // the metric's aggregation type; sum when the metric is unknown
@@ -28,8 +39,8 @@ type metricUsage struct {
 // charges is aggregated once.
 //
 // A failure to read the aggregation types falls back to sum, as the loop did.
-// A failed aggregate is reported in its metricUsage, so each caller keeps its
-// own policy for it.
+// A failed aggregate is reported in its metricUsage; both callers refuse to
+// price it.
 func planUsage(ctx context.Context, db *pgxpool.Pool, charges []domain.Charge,
 	customerID, subscriptionID string, start, end time.Time) map[string]metricUsage {
 	project := projectctx.From(ctx)
