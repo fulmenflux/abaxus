@@ -250,6 +250,12 @@ func main() {
 		worker.StartCleanup(ctx)
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		worker.SampleQueueDepth(ctx, config.QueueDepthInterval)
+	}()
+
 	if dedupStage != nil {
 		wg.Add(1)
 		go func() {
