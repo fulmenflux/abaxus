@@ -1,0 +1,427 @@
+{
+  "bulk_first": {
+    "created": 2,
+    "skipped_zero": 2,
+    "skipped_existing": 1,
+    "errors": [],
+    "customers": [
+      "g_two_subs",
+      "g_flat"
+    ]
+  },
+  "bulk_second": {
+    "created": 0,
+    "skipped_zero": 2,
+    "skipped_existing": 3,
+    "errors": [],
+    "customers": []
+  },
+  "invoices": [
+    {
+      "key": "auto_s_flat_2026-11",
+      "customer": "g_flat",
+      "number": "INV-000014",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-11-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "19.0000000000",
+      "billings": [
+        {
+          "subscription": "s_flat",
+          "amount": "19",
+          "lines": [
+            {
+              "charge": "base",
+              "quantity": "0",
+              "amount": "19"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_gone_2026-10",
+      "customer": "g_gone",
+      "number": "INV-000012",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-10-01T00:00:00Z",
+      "period_end": "2026-11-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "19.0000000000",
+      "billings": [
+        {
+          "subscription": "s_gone",
+          "amount": "19",
+          "lines": [
+            {
+              "charge": "base",
+              "quantity": "0",
+              "amount": "19"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_gone_2026-11",
+      "customer": "g_gone",
+      "number": "INV-000013",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-11-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "19.0000000000",
+      "billings": [
+        {
+          "subscription": "s_gone",
+          "amount": "19",
+          "lines": [
+            {
+              "charge": "base",
+              "quantity": "0",
+              "amount": "19"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_issued_2026-10",
+      "customer": "g_issued",
+      "number": "INV-000008",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-10-01T00:00:00Z",
+      "period_end": "2026-11-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "35.5000000000",
+      "billings": [
+        {
+          "subscription": "s_issued",
+          "amount": "35.5",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "210",
+              "amount": "15.5"
+            },
+            {
+              "charge": "gb",
+              "quantity": "8",
+              "amount": "20"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_issued_2026-11",
+      "customer": "g_issued",
+      "number": "INV-000009",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-11-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "0.0000000000",
+      "billings": [
+        {
+          "subscription": "s_issued",
+          "amount": "0",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "0",
+              "amount": "0"
+            },
+            {
+              "charge": "gb",
+              "quantity": "0",
+              "amount": "0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_prior_2026-10",
+      "customer": "g_prior",
+      "number": "INV-000006",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-10-01T00:00:00Z",
+      "period_end": "2026-11-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "35.5000000000",
+      "billings": [
+        {
+          "subscription": "s_prior",
+          "amount": "35.5",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "210",
+              "amount": "15.5"
+            },
+            {
+              "charge": "gb",
+              "quantity": "8",
+              "amount": "20"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_prior_2026-11",
+      "customer": "g_prior",
+      "number": "INV-000007",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-11-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "0.0000000000",
+      "billings": [
+        {
+          "subscription": "s_prior",
+          "amount": "0",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "0",
+              "amount": "0"
+            },
+            {
+              "charge": "gb",
+              "quantity": "0",
+              "amount": "0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_two_a_2026-10",
+      "customer": "g_two_subs",
+      "number": "INV-000003",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-10-01T00:00:00Z",
+      "period_end": "2026-11-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "35.5000000000",
+      "billings": [
+        {
+          "subscription": "s_two_a",
+          "amount": "35.5",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "210",
+              "amount": "15.5"
+            },
+            {
+              "charge": "gb",
+              "quantity": "8",
+              "amount": "20"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_two_a_2026-11",
+      "customer": "g_two_subs",
+      "number": "INV-000004",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-11-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "0.0000000000",
+      "billings": [
+        {
+          "subscription": "s_two_a",
+          "amount": "0",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "0",
+              "amount": "0"
+            },
+            {
+              "charge": "gb",
+              "quantity": "0",
+              "amount": "0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_two_b_2026-11",
+      "customer": "g_two_subs",
+      "number": "INV-000005",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-11-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "19.0000000000",
+      "billings": [
+        {
+          "subscription": "s_two_b",
+          "amount": "19",
+          "lines": [
+            {
+              "charge": "base",
+              "quantity": "0",
+              "amount": "19"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_zero_2026-10",
+      "customer": "g_zero",
+      "number": "INV-000010",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-10-01T00:00:00Z",
+      "period_end": "2026-11-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "0.0000000000",
+      "billings": [
+        {
+          "subscription": "s_zero",
+          "amount": "0",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "210",
+              "amount": "0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "auto_s_zero_2026-11",
+      "customer": "g_zero",
+      "number": "INV-000011",
+      "source": "auto",
+      "status": "issued",
+      "period_start": "2026-11-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "0.0000000000",
+      "billings": [
+        {
+          "subscription": "s_zero",
+          "amount": "0",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "0",
+              "amount": "0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "bulk_g_flat_s_flat_2026-12",
+      "customer": "g_flat",
+      "number": "INV-000002",
+      "source": "manual",
+      "status": "issued",
+      "period_start": "2026-11-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "19.0000000000",
+      "billings": [
+        {
+          "subscription": "s_flat",
+          "amount": "19",
+          "lines": [
+            {
+              "charge": "base",
+              "quantity": "0",
+              "amount": "19"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "bulk_g_two_subs_s_two_a+s_two_b_2026-12",
+      "customer": "g_two_subs",
+      "number": "INV-000001",
+      "source": "manual",
+      "status": "issued",
+      "period_start": "2026-10-01T00:00:00Z",
+      "period_end": "2026-12-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "54.5000000000",
+      "billings": [
+        {
+          "subscription": "s_two_a",
+          "amount": "35.5",
+          "lines": [
+            {
+              "charge": "calls",
+              "quantity": "210",
+              "amount": "15.5"
+            },
+            {
+              "charge": "gb",
+              "quantity": "8",
+              "amount": "20"
+            }
+          ]
+        },
+        {
+          "subscription": "s_two_b",
+          "amount": "19",
+          "lines": [
+            {
+              "charge": "base",
+              "quantity": "0",
+              "amount": "19"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "key": "open-key",
+      "customer": "g_issued",
+      "number": "",
+      "source": "manual",
+      "status": "issued",
+      "period_start": "2026-10-01T00:00:00Z",
+      "period_end": "2026-11-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "10.0000000000",
+      "billings": []
+    },
+    {
+      "key": "prior-key",
+      "customer": "g_prior",
+      "number": "",
+      "source": "manual",
+      "status": "paid",
+      "period_start": "2026-10-01T00:00:00Z",
+      "period_end": "2026-11-01T00:00:00Z",
+      "currency": "EUR",
+      "total": "10.0000000000",
+      "billings": []
+    }
+  ]
+}
