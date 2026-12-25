@@ -289,27 +289,40 @@ func (s *Service) Forecast(ctx context.Context, customerID, metricKey string) (F
 // Evaluate fires an alert for every budget threshold crossed this month that
 // has not alerted yet, across all projects. It returns how many it fired.
 // Safe to run from several replicas: the alert row is claimed before sending.
+//
+// The selection returns only thresholds that are crossed and have no alert
+// row for the month, so a run where nothing new is due writes nothing: a
+// budget that alerted at 50 percent on the first day is not re-claimed every
+// 30 seconds for the rest of the month. The crossing test is exact
+// (usage * 100 >= limit * threshold, in decimal). Each alert is still claimed
+// and sent one at a time, so a crash or a failed send leaves at most that one
+// alert to the next run.
 func (s *Service) Evaluate(ctx context.Context) (int, error) {
 	start, _ := monthOf(s.now())
 	rows, err := s.db.Query(ctx, `
-		SELECT b.id, b.project_id, b.customer_id, b.metric_key, b.limit_value, b.thresholds, COALESCE(ua.agg_value, 0)
+		SELECT b.id, b.project_id, b.customer_id, b.metric_key, b.limit_value, ua.agg_value, t.threshold
 		  FROM budgets b
 		  JOIN usage_aggregates ua
 		    ON ua.project_id = b.project_id AND ua.customer_id = b.customer_id
 		   AND ua.metric_key = b.metric_key AND ua.period_start = $1
-		 WHERE ua.agg_value * 100 >= b.limit_value * b.thresholds[1]`, start)
+		 CROSS JOIN LATERAL unnest(b.thresholds) WITH ORDINALITY AS t(threshold, ord)
+		 WHERE ua.agg_value * 100 >= b.limit_value * t.threshold
+		   AND NOT EXISTS (
+		       SELECT 1 FROM budget_alerts a
+		        WHERE a.budget_id = b.id AND a.period_start = $1 AND a.threshold = t.threshold)
+		 ORDER BY b.id, t.ord`, start)
 	if err != nil {
 		return 0, err
 	}
 	type due struct {
 		id, project, customer, metric string
 		limit, usage                  decimal.Decimal
-		thresholds                    []int
+		threshold                     int
 	}
 	var all []due
 	for rows.Next() {
 		var d due
-		if err := rows.Scan(&d.id, &d.project, &d.customer, &d.metric, &d.limit, &d.thresholds, &d.usage); err != nil {
+		if err := rows.Scan(&d.id, &d.project, &d.customer, &d.metric, &d.limit, &d.usage, &d.threshold); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -323,31 +336,26 @@ func (s *Service) Evaluate(ctx context.Context) (int, error) {
 	fired := 0
 	for _, d := range all {
 		pct, _ := d.usage.Div(d.limit).Mul(decimal.NewFromInt(100)).Float64()
-		for _, t := range d.thresholds {
-			if pct < float64(t) {
-				continue
-			}
-			tag, err := s.db.Exec(ctx, `
-				INSERT INTO budget_alerts (budget_id, period_start, threshold, usage_value)
-				VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, d.id, start, t, d.usage)
-			if err != nil {
-				return fired, err
-			}
-			if tag.RowsAffected() == 0 {
-				continue // already alerted
-			}
-			payload := map[string]any{
-				"budget_id": d.id, "customer_id": d.customer, "metric_key": d.metric,
-				"threshold": t, "usage": d.usage.String(), "limit": d.limit.String(),
-				"percent": pct, "period_start": start,
-			}
-			if err := s.wh.Publish(ctx, d.project, AlertEvent, payload); err != nil {
-				// Release the claim so the next run retries.
-				_, _ = s.db.Exec(ctx, `DELETE FROM budget_alerts WHERE budget_id=$1 AND period_start=$2 AND threshold=$3`, d.id, start, t)
-				return fired, err
-			}
-			fired++
+		tag, err := s.db.Exec(ctx, `
+			INSERT INTO budget_alerts (budget_id, period_start, threshold, usage_value)
+			VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, d.id, start, d.threshold, d.usage)
+		if err != nil {
+			return fired, err
 		}
+		if tag.RowsAffected() == 0 {
+			continue // another replica claimed it since the selection
+		}
+		payload := map[string]any{
+			"budget_id": d.id, "customer_id": d.customer, "metric_key": d.metric,
+			"threshold": d.threshold, "usage": d.usage.String(), "limit": d.limit.String(),
+			"percent": pct, "period_start": start,
+		}
+		if err := s.wh.Publish(ctx, d.project, AlertEvent, payload); err != nil {
+			// Release the claim so the next run retries.
+			_, _ = s.db.Exec(ctx, `DELETE FROM budget_alerts WHERE budget_id=$1 AND period_start=$2 AND threshold=$3`, d.id, start, d.threshold)
+			return fired, err
+		}
+		fired++
 	}
 	return fired, nil
 }

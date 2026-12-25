@@ -157,6 +157,47 @@ func TestBudgetsAlertsForecastAndDecisions(t *testing.T) {
 		assert.Equal(t, []int{50, 80}, alerts())
 	})
 
+	t.Run("a run with nothing new to alert writes nothing", func(t *testing.T) {
+		pool, counter := countedPool(t, st.db)
+		counted := budgets.NewService(pool, nil, zerologNop())
+		n, err := counted.Evaluate(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, 0, n)
+		// 50 and 80 alerted already; before the change each run re-claimed
+		// both with an INSERT that affected no row.
+		for _, r := range counter.matching("INSERT INTO budget_alerts") {
+			assert.NotZero(t, r.rows, "no-op claim: %s", r.sql)
+		}
+
+		// A second customer crosses its first threshold: exactly one claim.
+		cust2 := st.nextID("cust")
+		code, _ := st.json(t, "POST", "/v1/budgets", map[string]any{
+			"customer_id": cust2, "metric_key": metric, "limit": "100", "thresholds": []int{10, 20}})
+		require.Equal(t, http.StatusOK, code)
+		code, _ = st.post(t, "/v1/events", ev(st.nextID("e"), cust2, 15))
+		require.Equal(t, http.StatusAccepted, code)
+		eventually(t, 10*time.Second, "usage of the second customer", func() bool {
+			var ok bool
+			err := st.db.QueryRow(context.Background(),
+				`SELECT COALESCE(sum(agg_value),0) = 15 FROM usage_aggregates WHERE customer_id=$1`, cust2).Scan(&ok)
+			return err == nil && ok
+		})
+		counter.reset()
+		n, err = counted.Evaluate(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, 1, n, "only the 10 percent threshold of the second customer is new")
+		claims := counter.matching("INSERT INTO budget_alerts")
+		require.Len(t, claims, 1, "one claim, for the new threshold only")
+		assert.EqualValues(t, 1, claims[0].rows)
+
+		counter.reset()
+		n, err = counted.Evaluate(context.Background())
+		require.NoError(t, err)
+		assert.Equal(t, 0, n)
+		assert.Empty(t, counter.matching("INSERT INTO budget_alerts"), "nothing new, nothing written")
+		assert.Len(t, counter.runs, 1, "one statement: the selection")
+	})
+
 	t.Run("budget status reports usage and state", func(t *testing.T) {
 		_, out := st.json(t, "GET", "/v1/budgets?customer_id="+cust, nil)
 		row := out["data"].([]any)[0].(map[string]any)
