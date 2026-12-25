@@ -3,10 +3,12 @@ package events
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/eventstore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,4 +76,22 @@ func TestKeyHintIsBounded(t *testing.T) {
 		total += len(h.shards[i].cur) + len(h.shards[i].prev)
 	}
 	require.LessOrEqual(t, total, hintShards*2*4)
+}
+
+// hintKey runs twice per event on the log path; the key string is its only
+// allocation, and it keeps the project apart from the identity.
+func TestHintKey(t *testing.T) {
+	e := ev("evt-1", "h")
+	want := "p\x00" + string(eventstore.IdentityKey("s", "evt-1"))
+	require.Equal(t, want, hintKey(&e))
+
+	other := e
+	other.ProjectID = "q"
+	require.NotEqual(t, hintKey(&e), hintKey(&other))
+
+	long := e
+	long.ProjectID = strings.Repeat("p", 200) // past the stack buffer
+	require.Equal(t, long.ProjectID+"\x00"+string(eventstore.IdentityKey("s", "evt-1")), hintKey(&long))
+
+	require.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _ = hintKey(&e) }))
 }

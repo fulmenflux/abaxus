@@ -100,21 +100,33 @@ func KeyHash(source, id string) string {
 // idempotency key table stores and what the log pipeline partitions by.
 func IdentityKey(source, id string) []byte { return keyBytes(source, id) }
 
+// AppendIdentityKey appends the IdentityKey of (source, id) to dst. Callers
+// that build a longer key around it (the log key, the gateway hint) use it to
+// avoid a separate allocation for the 16 bytes.
+func AppendIdentityKey(dst []byte, source, id string) []byte {
+	k := identity(source, id)
+	return append(dst, k[:]...)
+}
+
 // keyBytes is the stored form of KeyHash: the first 16 bytes of the same
 // SHA-256 (128 bits; the chance of two identities colliding among 10^13 keys is
 // about 10^-13, and a collision with different content is still reported as a
 // conflict). Half the size of the hex text, so the key index is a quarter of
 // what it was (ADR-020).
-//
-// The hashed input is built in a stack buffer (no string concatenation) and
-// only the 16 kept bytes are allocated.
 func keyBytes(source, id string) []byte {
+	k := identity(source, id)
+	return k[:]
+}
+
+// identity computes the key by value. The hashed input is built in a stack
+// buffer (no string concatenation), so nothing is allocated here; keyBytes
+// allocates only the 16 bytes it returns, and AppendIdentityKey nothing beyond
+// what dst needs.
+func identity(source, id string) [16]byte {
 	var stack [256]byte
 	in := append(append(append(stack[:0], source...), 0x1f), id...)
 	h := sha256.Sum256(in)
-	out := make([]byte, 16)
-	copy(out, h[:16])
-	return out
+	return [16]byte(h[:16])
 }
 
 // storedKey maps a KeyHash string to its stored form. A string that is not the

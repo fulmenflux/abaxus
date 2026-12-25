@@ -30,11 +30,10 @@ func (g *Gateway) Close() error { return g.raw.Close() }
 // same identity has the same key, so it lands in the same partition and meets
 // the same key store.
 func RawKey(projectID, source, id string) []byte {
-	ident := eventstore.IdentityKey(source, id)
-	k := make([]byte, 0, len(projectID)+1+len(ident))
+	k := make([]byte, 0, len(projectID)+1+16)
 	k = append(k, projectID...)
 	k = append(k, 0)
-	return append(k, ident...)
+	return eventstore.AppendIdentityKey(k, source, id)
 }
 
 // Publish writes the events and returns when the broker has them on every
