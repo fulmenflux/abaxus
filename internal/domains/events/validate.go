@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
-	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/shopspring/decimal"
 )
 
@@ -18,7 +17,9 @@ var maxEventValue = decimal.New(1, 10)
 // validateInput parses and validates a CloudEvents envelope and returns a
 // ready-to-store Event. It performs no I/O. projectID comes from the
 // authenticated API key. The event is returned by value: callers append it to
-// a presized slice, so it is never allocated on its own.
+// a presized slice, so it is never allocated on its own. Seq is left empty:
+// the caller assigns it from one idgen.Seq per batch, so that seq follows the
+// order of the input.
 //
 // The idempotency identity is (project, source, id). A missing source becomes
 // domain.DefaultEventSource, never the name of the endpoint, so the same event
@@ -70,7 +71,6 @@ func validateInput(input domain.EventInput, projectID string, now time.Time) (do
 	}
 
 	return domain.Event{
-		Seq:         idgen.NewULID(),
 		ID:          input.ID,
 		Source:      source,
 		SpecVersion: specVersion,
