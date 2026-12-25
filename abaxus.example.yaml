@@ -32,6 +32,13 @@ database:
   # Env: DATABASE_URL  (recommended — avoids committing credentials)
   url: "postgres://abaxus:secret@localhost:5432/abaxus?sslmode=disable"
 
+  # Connection pool size, shared by the group-commit flushers, the sink and
+  # queue workers and every request. Raise it when
+  # billing_db_pool_empty_acquires_total keeps growing (requests waiting for a
+  # connection); keep it within the server's max_connections across replicas.
+  # Env: DATABASE_MAX_CONNS
+  max_conns: 20
+
 # ── Security ──────────────────────────────────────────────────────────────────
 security:
   # Shared secret used as the API Bearer token for machine-to-machine auth.

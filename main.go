@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"flag"
 	"fmt"
+	"math"
 	"net/http"
 	_ "net/http/pprof" // registered on the private PPROF_ADDR listener only
 	"os"
@@ -29,6 +30,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/pipeline"
 	"github.com/abaxus/abaxus-api/internal/queue"
 	"github.com/abaxus/abaxus-api/internal/webhooks"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 )
 
@@ -65,11 +67,17 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pool, err := pgdb.New(ctx, cfg.Database.URL, pgdb.DefaultPoolOptions())
+	poolOpts := pgdb.DefaultPoolOptions()
+	if cfg.Database.MaxConns > 0 {
+		poolOpts.MaxConns = int32(min(cfg.Database.MaxConns, math.MaxInt32))
+		poolOpts.MinConns = min(poolOpts.MinConns, poolOpts.MaxConns)
+	}
+	pool, err := pgdb.New(ctx, cfg.Database.URL, poolOpts)
 	if err != nil {
 		logger.Fatal().Err(err).Msg("database connection failed")
 	}
 	defer pool.Close()
+	prometheus.MustRegister(pgdb.NewStatsCollector(pool))
 
 	// ── Migrations ────────────────────────────────────────────────────────────
 	if err := migrations.Run(ctx, pool); err != nil {

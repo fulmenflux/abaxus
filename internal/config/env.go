@@ -13,6 +13,7 @@ import (
 //
 //	Core
 //	  DATABASE_URL        → cfg.Database.URL
+//	  DATABASE_MAX_CONNS  → cfg.Database.MaxConns
 //	  API_MASTER_KEY      → cfg.Security.MasterKey
 //	  API_KEY_CACHE_SECONDS → cfg.Security.APIKeyCacheSeconds
 //	  ENCRYPTION_KEY      → cfg.Security.EncryptionKey
@@ -44,6 +45,7 @@ import (
 func applyEnv(cfg *Config) {
 	// Core.
 	overrideStr(&cfg.Database.URL, "DATABASE_URL")
+	overrideInt(&cfg.Database.MaxConns, "DATABASE_MAX_CONNS")
 	overrideStr(&cfg.Security.MasterKey, "API_MASTER_KEY")
 	overrideStr(&cfg.Security.EncryptionKey, "ENCRYPTION_KEY")
 	overrideInt(&cfg.Security.APIKeyCacheSeconds, "API_KEY_CACHE_SECONDS")
