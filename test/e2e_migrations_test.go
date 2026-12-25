@@ -11,10 +11,13 @@ package test
 // a restart, does not lose data.
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/migrations"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -103,4 +106,70 @@ func (s *E2ESuite) TestUsageAggregatesHasNoDuplicateIndex() {
 	require.NoError(t, s.db.QueryRow(s.ctx,
 		`SELECT pg_get_indexdef('usage_aggregates_pkey'::regclass)`).Scan(&pk))
 	assert.Contains(t, pk, "(project_id, customer_id, metric_key, period_start)")
+}
+
+// The exact-usage index on events is built online (migrations.BuildIndexes):
+// on a fresh database it exists and is valid, and an upgraded database that
+// still has idx_events_subject_type, with a partition index left invalid by
+// an interrupted build, ends with the new index valid on every partition and
+// the old one gone. The usage query reads it index-only.
+func (s *E2ESuite) TestEventsUsageIndexIsBuiltOnline() {
+	t := s.T()
+	q := func(sql string, args ...any) {
+		_, err := s.db.Exec(s.ctx, sql, args...)
+		require.NoError(t, err)
+	}
+	state := func() (parentValid bool, partitions, attached int, oldExists bool) {
+		require.NoError(t, s.db.QueryRow(s.ctx, `
+			SELECT COALESCE((SELECT x.indisvalid FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid WHERE c.relname = 'idx_events_usage'), false),
+			       (SELECT count(*) FROM pg_inherits WHERE inhparent = 'events'::regclass),
+			       (SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhparent WHERE c.relname = 'idx_events_usage'),
+			       EXISTS (SELECT 1 FROM pg_class WHERE relname = 'idx_events_subject_type')`).
+			Scan(&parentValid, &partitions, &attached, &oldExists))
+		return
+	}
+
+	valid, parts, attached, old := state()
+	require.True(t, valid, "fresh database: index valid")
+	require.Equal(t, parts, attached, "every partition attached")
+	require.False(t, old)
+
+	// Simulate a database from before the change, interrupted mid-build.
+	q(`DROP INDEX idx_events_usage`)
+	q(`CREATE INDEX idx_events_subject_type ON events (subject, type, event_time)`)
+	var part string
+	require.NoError(t, s.db.QueryRow(s.ctx,
+		`SELECT k.relname FROM pg_inherits i JOIN pg_class k ON k.oid = i.inhrelid WHERE i.inhparent = 'events'::regclass ORDER BY 1 LIMIT 1`).Scan(&part))
+	q(fmt.Sprintf(`CREATE INDEX %s ON %s (subject, type, project_id, event_time) INCLUDE (value)`, part+"_usage_idx", part))
+	q(`UPDATE pg_index SET indisvalid = false WHERE indexrelid = $1::regclass`, part+"_usage_idx")
+
+	// Another process holding the build lock: this one skips.
+	conn, err := s.db.Acquire(s.ctx)
+	require.NoError(t, err)
+	_, err = conn.Exec(s.ctx, `SELECT pg_advisory_lock(x'61626178757301'::bigint)`)
+	require.NoError(t, err)
+	require.NoError(t, migrations.BuildIndexes(s.ctx, s.db))
+	valid, _, _, old = state()
+	require.False(t, valid, "skipped while locked")
+	require.True(t, old)
+	_, err = conn.Exec(s.ctx, `SELECT pg_advisory_unlock(x'61626178757301'::bigint)`)
+	require.NoError(t, err)
+	conn.Release()
+
+	require.NoError(t, migrations.BuildIndexes(s.ctx, s.db))
+	valid, parts, attached, old = state()
+	assert.True(t, valid, "upgrade: index valid")
+	assert.Equal(t, parts, attached, "every partition attached")
+	assert.False(t, old, "old index dropped")
+	require.NoError(t, migrations.BuildIndexes(s.ctx, s.db), "a second run has nothing to do")
+
+	// The usage query uses it, index-only.
+	q(`SET enable_seqscan = off`) // the suite's table is small; ask for the plan the index gives
+	defer q(`RESET enable_seqscan`)
+	rows, err := s.db.Query(s.ctx, `EXPLAIN SELECT COALESCE(SUM(value), 0), COUNT(*) FROM events
+		WHERE subject = 'c' AND type = 't' AND event_time >= now() - interval '1 day' AND event_time < now() AND project_id = 'p'`)
+	require.NoError(t, err)
+	plan, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	require.NoError(t, err)
+	assert.Contains(t, strings.Join(plan, "\n"), "Index Only Scan")
 }
