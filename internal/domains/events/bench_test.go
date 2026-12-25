@@ -57,10 +57,11 @@ func BenchmarkIngestManyValidate1000(b *testing.B) {
 	now := time.Now().UTC()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		var evts []domain.Event
+		// As ingestMany does: one presized slice, events validated into it.
+		evts := make([]domain.Event, 0, len(ins))
 		for _, in := range ins {
 			e, _ := validateInput(in, "proj_1", now)
-			evts = append(evts, *e)
+			evts = append(evts, e)
 		}
 		_ = evts
 	}
@@ -101,7 +102,7 @@ func BenchmarkLogSinkSubmit1000(b *testing.B) {
 	evts := make([]domain.Event, 0, 1000)
 	for _, in := range ins {
 		e, _ := validateInput(in, "proj_1", now)
-		evts = append(evts, *e)
+		evts = append(evts, e)
 	}
 	l := newLogSink(nopPub{})
 	b.ReportAllocs()

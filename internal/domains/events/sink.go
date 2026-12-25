@@ -94,7 +94,11 @@ func (d *directSink) start() {
 }
 
 func (d *directSink) flush(ctx context.Context, subs [][]domain.Event) ([][]eventstore.Outcome, error) {
-	var all []domain.Event
+	n := 0
+	for _, s := range subs {
+		n += len(s)
+	}
+	all := make([]domain.Event, 0, n)
 	for _, s := range subs {
 		all = append(all, s...)
 	}

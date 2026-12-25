@@ -105,9 +105,16 @@ func IdentityKey(source, id string) []byte { return keyBytes(source, id) }
 // about 10^-13, and a collision with different content is still reported as a
 // conflict). Half the size of the hex text, so the key index is a quarter of
 // what it was (ADR-020).
+//
+// The hashed input is built in a stack buffer (no string concatenation) and
+// only the 16 kept bytes are allocated.
 func keyBytes(source, id string) []byte {
-	h := sha256.Sum256([]byte(source + "\x1f" + id))
-	return h[:16]
+	var stack [256]byte
+	in := append(append(append(stack[:0], source...), 0x1f), id...)
+	h := sha256.Sum256(in)
+	out := make([]byte, 16)
+	copy(out, h[:16])
+	return out
 }
 
 // storedKey maps a KeyHash string to its stored form. A string that is not the
@@ -169,7 +176,8 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 	eventIDs := make([]string, n)
 	payloadHashes := make([][]byte, n)
 	times := make([]time.Time, n)
-	for i, e := range evts {
+	for i := range evts {
+		e := &evts[i]
 		projects[i], hashes[i], eventIDs[i] = e.ProjectID, keyBytes(e.Source, e.ID), e.ID
 		payloadHashes[i], times[i] = hashBytes(e.PayloadHash), e.Time
 	}
@@ -206,14 +214,14 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 	}
 
 	// The first occurrence of a claimed key is the event that won it.
-	var fresh []domain.Event
+	fresh := make([]domain.Event, 0, len(claimed))
 	won := make(map[string]bool, len(claimed))
 	var lost []int // indexes of events that did not win their key
-	for i, e := range evts {
-		k := e.ProjectID + "\x00" + string(hashes[i])
+	for i := range evts {
+		k := evts[i].ProjectID + "\x00" + string(hashes[i])
 		if claimed[k] && !won[k] {
 			won[k] = true
-			fresh = append(fresh, e)
+			fresh = append(fresh, evts[i])
 			res.Outcomes[i] = OutcomeNew
 			continue
 		}
@@ -251,7 +259,7 @@ func writeBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteM
 			return res, fmt.Errorf("read existing keys: %w", err)
 		}
 		for _, i := range lost {
-			e := evts[i]
+			e := &evts[i]
 			ph, ok := existing[e.ProjectID+"\x00"+string(hashes[i])]
 			// An empty stored hash means the key predates payload hashing: treat as a repeat.
 			if ok && ph != "" && e.PayloadHash != "" && ph != e.PayloadHash {
@@ -297,14 +305,15 @@ func insertEvents(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode Writ
 	props := make([]string, n)
 	project := make([]string, n)
 	period := make([]time.Time, n)
-	for i, e := range evts {
+	for i := range evts {
+		e := &evts[i]
 		seq[i], id[i], source[i], spec[i] = e.Seq, e.ID, e.Source, e.SpecVersion
 		typ[i], subject[i], subID[i] = e.Type, e.Subject, e.Data.SubscriptionID
 		value[i] = e.Data.Value.String()
 		evTime[i], recv[i] = e.Time, e.ReceivedAt
 		props[i] = string(e.Data.Properties)
 		project[i] = e.ProjectID
-		period[i] = PeriodStart(e)
+		period[i] = PeriodStart(*e)
 	}
 
 	const input = `WITH input AS (

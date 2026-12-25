@@ -60,16 +60,15 @@ func (s *eventService) ingestMany(ctx context.Context, inputs []domain.EventInpu
 	projectID := projectIDFrom(ctx)
 	now := s.now()
 
-	var (
-		evts []domain.Event
-		idx  []int // evts[k] came from inputs[idx[k]]
-	)
-	for i, input := range inputs {
-		evt, apiErr := validateInput(input, projectID, now)
+	evts := make([]domain.Event, 0, len(inputs))
+	idx := make([]int, 0, len(inputs)) // evts[k] came from inputs[idx[k]]
+	for i := range inputs {
+		ev, apiErr := validateInput(inputs[i], projectID, now)
 		if apiErr != nil {
 			out[i] = result{err: apiErr}
 			continue
 		}
+		evt := &ev
 		pol, err := s.policies.get(ctx, projectID, evt.Type)
 		if err != nil {
 			out[i] = result{err: &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to load metric policy"}}
@@ -90,7 +89,7 @@ func (s *eventService) ingestMany(ctx context.Context, inputs []domain.EventInpu
 				continue
 			}
 		}
-		evts = append(evts, *evt)
+		evts = append(evts, ev)
 		idx = append(idx, i)
 	}
 	if len(evts) == 0 {
