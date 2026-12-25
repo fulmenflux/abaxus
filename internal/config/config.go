@@ -69,7 +69,9 @@ const (
 	ConsistencyEventual = "eventual"
 	ConsistencyExact    = "exact"
 
-	QueuePollInterval  = 500 * time.Millisecond
+	QueuePollInterval = 500 * time.Millisecond
+	// QueueDepthInterval is how often the queue-depth gauge is refreshed.
+	QueueDepthInterval = 5 * time.Second
 	QueueBatchSize     = 100
 	QueueClaimDuration = 5 * time.Minute
 

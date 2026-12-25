@@ -92,6 +92,24 @@ func (w *Worker) Start(ctx context.Context, workerID string) {
 	}
 }
 
+// SampleQueueDepth sets the queue-depth gauge every interval until ctx ends.
+// Run one per process. The count is a scan of the pending rows; the workers
+// used to run it after every pass, several times a second each, which during
+// a backlog (when the queue is long) added a scan of the whole backlog per
+// pass (audit R-04). The gauge is now at most one interval old.
+func (w *Worker) SampleQueueDepth(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		w.metrics.QueueDepth.Set(float64(w.store.QueueDepth(ctx)))
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
 // isRetryable reports PostgreSQL errors that mean "try the same work again":
 // a detected deadlock (40P01) or a serialisation failure (40001).
 func isRetryable(err error) bool {
@@ -177,7 +195,6 @@ func (w *Worker) processAtomic(ctx context.Context) int {
 		total += n
 		single = false
 	}
-	w.metrics.QueueDepth.Set(float64(w.store.QueueDepth(ctx)))
 	return total
 }
 
@@ -252,7 +269,6 @@ func (w *Worker) processLegacy(ctx context.Context, workerID string) int {
 		processed++
 	}
 
-	w.metrics.QueueDepth.Set(float64(w.store.QueueDepth(ctx)))
 	return processed
 }
 
