@@ -46,6 +46,28 @@ type InvoiceRepository interface {
 	// ListActiveSubscriptionsForAutoInvoicing returns all active subscriptions with the
 	// fields needed by the background auto-invoicing worker.
 	ListActiveSubscriptionsForAutoInvoicing(ctx context.Context) ([]ActiveSubscriptionRow, error)
+	// ExistingIdempotencyKeys returns which of keys already name an invoice,
+	// in a few statements whatever the number of keys.
+	ExistingIdempotencyKeys(ctx context.Context, keys []string) (map[string]bool, error)
+	// BulkInvoicingInputs reads, for every customer of the project at once,
+	// what bulk invoicing used to read customer by customer.
+	BulkInvoicingInputs(ctx context.Context) (BulkInputs, error)
+}
+
+// BulkInputs is what bulk invoicing needs to know about every customer of
+// the project, read in three statements: the answers of
+// HasOutstandingIssuedInvoice, ListActiveSubscriptionIDsForCustomer (with each
+// subscription's start date) and GetLastInvoicePeriodEnd.
+type BulkInputs struct {
+	OutstandingIssued map[string]bool                // customer -> has an issued invoice
+	Subscriptions     map[string][]SubscriptionStart // customer -> active subscriptions, in table order
+	LastPeriodEnd     map[string]time.Time           // customer -> latest period_end of its invoices
+}
+
+// SubscriptionStart is an active subscription and its start date.
+type SubscriptionStart struct {
+	ID        string
+	StartDate time.Time
 }
 
 // InvoiceListFilter holds query parameters for invoice listing.

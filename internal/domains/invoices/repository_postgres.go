@@ -240,6 +240,101 @@ func (r *postgresInvoiceRepository) ListActiveSubscriptionIDsForCustomer(ctx con
 	return ids, rows.Err()
 }
 
+// idempotencyKeyChunk bounds the array sent per statement.
+const idempotencyKeyChunk = 5000
+
+func (r *postgresInvoiceRepository) ExistingIdempotencyKeys(ctx context.Context, keys []string) (map[string]bool, error) {
+	found := make(map[string]bool)
+	for start := 0; start < len(keys); start += idempotencyKeyChunk {
+		chunk := keys[start:min(start+idempotencyKeyChunk, len(keys))]
+		rows, err := r.db.Query(ctx, `SELECT idempotency_key FROM invoices WHERE idempotency_key = ANY($1)`, chunk)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			found[k] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return found, nil
+}
+
+func (r *postgresInvoiceRepository) BulkInvoicingInputs(ctx context.Context) (BulkInputs, error) {
+	in := BulkInputs{
+		OutstandingIssued: map[string]bool{},
+		Subscriptions:     map[string][]SubscriptionStart{},
+		LastPeriodEnd:     map[string]time.Time{},
+	}
+	project := projectctx.From(ctx)
+
+	rows, err := r.db.Query(ctx,
+		`SELECT DISTINCT customer_id FROM invoices WHERE status = 'issued' AND ($1 = '' OR project_id = $1)`, project)
+	if err != nil {
+		return in, err
+	}
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			rows.Close()
+			return in, err
+		}
+		in.OutstandingIssued[c] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return in, err
+	}
+
+	// ctid order is the order the per-customer query returned rows in (an
+	// index scan returns equal keys in heap order), and it decides the order
+	// of the billings on an invoice.
+	rows, err = r.db.Query(ctx,
+		`SELECT customer_id, id, start_date FROM subscriptions
+		  WHERE status = 'active' AND ($1 = '' OR project_id = $1)
+		  ORDER BY customer_id, ctid`, project)
+	if err != nil {
+		return in, err
+	}
+	for rows.Next() {
+		var c string
+		var s SubscriptionStart
+		if err := rows.Scan(&c, &s.ID, &s.StartDate); err != nil {
+			rows.Close()
+			return in, err
+		}
+		in.Subscriptions[c] = append(in.Subscriptions[c], s)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return in, err
+	}
+
+	rows, err = r.db.Query(ctx,
+		`SELECT customer_id, max(period_end) FROM invoices WHERE ($1 = '' OR project_id = $1) GROUP BY customer_id`, project)
+	if err != nil {
+		return in, err
+	}
+	for rows.Next() {
+		var c string
+		var t time.Time
+		if err := rows.Scan(&c, &t); err != nil {
+			rows.Close()
+			return in, err
+		}
+		in.LastPeriodEnd[c] = t
+	}
+	rows.Close()
+	return in, rows.Err()
+}
+
 // ── internal helpers ──────────────────────────────────────────────────────────
 
 type rowScanner interface {
