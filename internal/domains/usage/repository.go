@@ -27,6 +27,7 @@ type UsageRepository interface {
 
 // AggregateRow is one usage_aggregates row plus its metric's aggregation_type.
 type AggregateRow struct {
+	ProjectID       string
 	CustomerID      string
 	MetricKey       string
 	PeriodStart     time.Time

@@ -121,7 +121,8 @@ func ForecastSpend(ctx context.Context, db *pgxpool.Pool, subscriptionID string,
 				aggType = string(aggregation.Sum)
 			}
 			r, err := aggregation.ParseSQL(aggType, db).Aggregate(ctx, aggregation.AggregateParams{
-				CustomerID: sub.CustomerID, SubscriptionID: sub.ID, MetricKey: charge.MetricKey, PeriodStart: start, PeriodEnd: end,
+				ProjectID: projectctx.From(ctx), CustomerID: sub.CustomerID, SubscriptionID: sub.ID,
+				MetricKey: charge.MetricKey, PeriodStart: start, PeriodEnd: end,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("usage of %s: %w", charge.MetricKey, err)

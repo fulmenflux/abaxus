@@ -105,6 +105,7 @@ func Compute(ctx context.Context, db *pgxpool.Pool, req domain.CalculateRequest)
 			}
 
 			r, err := aggregation.ParseSQL(aggType, db).Aggregate(ctx, aggregation.AggregateParams{
+				ProjectID:      projectctx.From(ctx),
 				CustomerID:     sub.CustomerID,
 				SubscriptionID: sub.ID,
 				MetricKey:      charge.MetricKey,

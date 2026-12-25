@@ -50,24 +50,19 @@ func (i implSQL) Aggregate(ctx context.Context, p AggregateParams) (AggregateRes
 	var res AggregateResult
 	expr := sqlFor(i.t)
 
-	var query string
-	var args []any
-
+	query := fmt.Sprintf(
+		`SELECT COALESCE(%s, 0), COUNT(*) FROM events
+		 WHERE subject = $1 AND type = $2
+		   AND event_time >= $3 AND event_time < $4`,
+		expr)
+	args := []any{p.CustomerID, p.MetricKey, p.PeriodStart, p.PeriodEnd}
 	if p.SubscriptionID != "" {
-		query = fmt.Sprintf(
-			`SELECT COALESCE(%s, 0), COUNT(*) FROM events
-			 WHERE subject = $1 AND type = $2
-			   AND event_time >= $3 AND event_time < $4
-			   AND subscription_id = $5`,
-			expr)
-		args = []any{p.CustomerID, p.MetricKey, p.PeriodStart, p.PeriodEnd, p.SubscriptionID}
-	} else {
-		query = fmt.Sprintf(
-			`SELECT COALESCE(%s, 0), COUNT(*) FROM events
-			 WHERE subject = $1 AND type = $2
-			   AND event_time >= $3 AND event_time < $4`,
-			expr)
-		args = []any{p.CustomerID, p.MetricKey, p.PeriodStart, p.PeriodEnd}
+		args = append(args, p.SubscriptionID)
+		query += fmt.Sprintf(` AND subscription_id = $%d`, len(args))
+	}
+	if p.ProjectID != "" {
+		args = append(args, p.ProjectID)
+		query += fmt.Sprintf(` AND project_id = $%d`, len(args))
 	}
 
 	err := i.db.QueryRow(ctx, query, args...).Scan(&res.Value, &res.EventCount)
@@ -89,9 +84,10 @@ func sqlFor(t Type) string {
 	case Min:
 		return "MIN(value)"
 	case Last:
-		return "(SELECT value FROM events e2 WHERE e2.subject = events.subject" +
-			" AND e2.type = events.type" +
-			" AND e2.event_time >= events.event_time ORDER BY e2.event_time DESC LIMIT 1)"
+		// The value of the latest event in the filtered set, computed in the same
+		// scan as the count. Equal times are broken by seq (assigned at ingest,
+		// increasing), so the later arrival wins.
+		return "(array_agg(value ORDER BY event_time DESC, seq DESC))[1]"
 	case UniqueCount:
 		// Outcome-kind metrics (ADR-006) naturally dedupe by agent_run_id;
 		// plain counters dedupe by user_id. COALESCE keeps one aggregation
