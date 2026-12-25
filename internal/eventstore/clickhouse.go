@@ -150,7 +150,7 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 		var ev domain.Event
 		if err := rows.Scan(&ev.Seq, &ev.ID, &ev.Source, &ev.SpecVersion, &ev.Type, &ev.Subject,
 			&ev.Data.SubscriptionID, &ev.Data.Value, &ev.Time, &ev.ReceivedAt, &ev.Data.Properties); err != nil {
-			continue
+			return nil, fmt.Errorf("clickhouse list events: scan row: %w", err)
 		}
 		evts = append(evts, ev)
 	}
@@ -198,7 +198,7 @@ func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]d
 		var b domain.HistogramBucket
 		var bucket time.Time
 		if err := rows.Scan(&bucket, &b.Count, &b.TotalValue); err != nil {
-			continue
+			return nil, fmt.Errorf("clickhouse histogram: scan row: %w", err)
 		}
 		b.Date = bucket.Format("2006-01-02")
 		buckets = append(buckets, b)

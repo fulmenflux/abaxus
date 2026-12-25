@@ -78,7 +78,9 @@ func (s *PostgresStore) InvalidateAggregates(ctx context.Context, projectID, cus
 }
 
 func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.Event, error) {
-	query := `SELECT seq, id, source, specversion, type, subject, subscription_id, value,
+	// subscription_id is nullable (rows from before it was always written,
+	// or written by hand) and scans into a string, hence the COALESCE.
+	query := `SELECT seq, id, source, specversion, type, subject, COALESCE(subscription_id, ''), value,
 	           event_time, received_at, properties
 	          FROM events WHERE 1=1`
 	args := []any{}
@@ -138,7 +140,9 @@ func (s *PostgresStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.
 		var ev domain.Event
 		if err := rows.Scan(&ev.Seq, &ev.ID, &ev.Source, &ev.SpecVersion, &ev.Type, &ev.Subject,
 			&ev.Data.SubscriptionID, &ev.Data.Value, &ev.Time, &ev.ReceivedAt, &ev.Data.Properties); err != nil {
-			continue
+			// A row that cannot be read is an error, not a gap: paging is by
+			// seq, so a skipped row would be missing from every page.
+			return nil, fmt.Errorf("list events: scan row: %w", err)
 		}
 		evts = append(evts, ev)
 	}
@@ -190,7 +194,7 @@ func histogram(ctx context.Context, db *pgxpool.Pool, bucketExpr string, f Histo
 		var b domain.HistogramBucket
 		var bucket time.Time
 		if err := rows.Scan(&bucket, &b.Count, &b.TotalValue); err != nil {
-			continue
+			return nil, fmt.Errorf("histogram: scan row: %w", err)
 		}
 		b.Date = bucket.Format("2006-01-02")
 		buckets = append(buckets, b)
