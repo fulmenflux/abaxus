@@ -14,6 +14,7 @@ import (
 //	Core
 //	  DATABASE_URL        → cfg.Database.URL
 //	  API_MASTER_KEY      → cfg.Security.MasterKey
+//	  API_KEY_CACHE_SECONDS → cfg.Security.APIKeyCacheSeconds
 //	  ENCRYPTION_KEY      → cfg.Security.EncryptionKey
 //	  PORT                → cfg.Server.Port
 //	  LOG_LEVEL           → cfg.Server.LogLevel
@@ -45,6 +46,7 @@ func applyEnv(cfg *Config) {
 	overrideStr(&cfg.Database.URL, "DATABASE_URL")
 	overrideStr(&cfg.Security.MasterKey, "API_MASTER_KEY")
 	overrideStr(&cfg.Security.EncryptionKey, "ENCRYPTION_KEY")
+	overrideInt(&cfg.Security.APIKeyCacheSeconds, "API_KEY_CACHE_SECONDS")
 	overrideStr(&cfg.Server.Port, "PORT")
 	overrideStr(&cfg.Server.LogLevel, "LOG_LEVEL")
 	overrideStr(&cfg.Server.CORSOrigins, "CORS_ORIGINS")

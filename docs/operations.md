@@ -70,6 +70,18 @@ and dies before acking it, the row is stuck, not lost. The cleanup pass
 past `QueueClaimDuration` back to `pending`, so another replica picks it up
 on the next poll.
 
+**What each replica caches, and for how long**: a replica keeps a few
+answers in memory instead of asking Postgres on every request. A change to
+one of them reaches every replica within its time to live, not at once.
+
+| Cached | Time to live | Setting |
+|---|---|---|
+| API key resolution (by SHA-256 of the key) | 5 s; unknown keys at most 1 s | `security.api_key_cache_seconds` (`0` disables) |
+| Metric ingest policy (clock skew, late-event policy) | 5 s | built in |
+
+To revoke an API key, set `active = false` on its `api_keys` row: every
+replica refuses it within `security.api_key_cache_seconds`.
+
 ## Events partitioning and retention (ADR-008)
 
 `events` is RANGE-partitioned by `event_time` into monthly partitions

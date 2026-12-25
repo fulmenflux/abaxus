@@ -43,6 +43,14 @@ security:
   # Env: ENCRYPTION_KEY  (strongly recommended over YAML)
   encryption_key: ""
 
+  # Seconds each instance keeps a resolved API key in memory instead of
+  # reading it from the database on every request (keyed by the key's
+  # SHA-256, never the key itself). A key deactivated in the database is
+  # refused by every instance within this time; keep it at seconds.
+  # Unknown keys are remembered for at most 1 second. 0 disables the cache.
+  # Env: API_KEY_CACHE_SECONDS
+  api_key_cache_seconds: 5
+
 # ── Event pipeline ────────────────────────────────────────────────────────────
 events:
   # Maximum number of events accepted in a single batch ingest request.

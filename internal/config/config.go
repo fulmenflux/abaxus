@@ -78,6 +78,10 @@ const (
 	// applied when a metric hasn't set its own clock_skew_tolerance_seconds.
 	DefaultClockSkewToleranceSeconds = 300
 
+	// DefaultAPIKeyCacheSeconds bounds how long a deactivated API key keeps
+	// working on an instance that resolved it before (security.api_key_cache_seconds).
+	DefaultAPIKeyCacheSeconds = 5
+
 	// Late-event policies (ADR-002): govern events whose `time` falls in a
 	// billing period (calendar month) earlier than the current one.
 	LateEventAcceptIntoOpenPeriod = "accept_into_open_period"
@@ -154,6 +158,11 @@ type SecurityConfig struct {
 	// EncryptionKey is a 32-byte hex-encoded AES-256 key used to encrypt
 	// stored payment credentials.
 	EncryptionKey string `yaml:"encryption_key"`
+	// APIKeyCacheSeconds is how long each instance keeps a resolved API key
+	// in memory instead of reading it from PostgreSQL on every request. A key
+	// deactivated in the database is refused by every instance within this
+	// time. 0 disables the cache. Default DefaultAPIKeyCacheSeconds.
+	APIKeyCacheSeconds int `yaml:"api_key_cache_seconds"`
 }
 
 // KafkaConfig holds Kafka broker connection parameters.
@@ -333,6 +342,7 @@ type Config struct {
 // YAML or env values overlay these at load time.
 func defaults() Config {
 	return Config{
+		Security: SecurityConfig{APIKeyCacheSeconds: DefaultAPIKeyCacheSeconds},
 		Server: ServerConfig{
 			Port:        DefaultPort,
 			LogLevel:    DefaultLogLevel,
