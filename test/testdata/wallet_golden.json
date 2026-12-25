@@ -1,0 +1,706 @@
+[
+  {
+    "step": "wallet of a customer without entries",
+    "status": 200,
+    "body": {
+      "balance": "0",
+      "currency": "",
+      "customer_id": "w_main",
+      "entries": []
+    }
+  },
+  {
+    "step": "wallet of an unknown customer",
+    "status": 404,
+    "body": {
+      "error": {
+        "code": "NOT_FOUND",
+        "documentation_url": "https://docs.platform.com/errors/NOT_FOUND",
+        "field": "customer_id",
+        "message": "Customer not found"
+      }
+    }
+  },
+  {
+    "step": "grant to an unknown customer",
+    "status": 404,
+    "body": {
+      "error": {
+        "code": "NOT_FOUND",
+        "documentation_url": "https://docs.platform.com/errors/NOT_FOUND",
+        "field": "customer_id",
+        "message": "Customer not found"
+      }
+    }
+  },
+  {
+    "step": "first grant",
+    "status": 201,
+    "body": {
+      "entry": {
+        "amount": "100",
+        "currency": "EUR",
+        "kind": "grant",
+        "note": "top-up",
+        "reference": "r1"
+      },
+      "idempotent": false
+    }
+  },
+  {
+    "step": "same grant again",
+    "status": 200,
+    "body": {
+      "entry": {
+        "amount": "100",
+        "currency": "EUR",
+        "kind": "grant",
+        "note": "top-up",
+        "reference": "r1"
+      },
+      "idempotent": true
+    }
+  },
+  {
+    "step": "same reference, other amount",
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "IDEMPOTENCY_CONFLICT",
+        "documentation_url": "https://docs.platform.com/errors/IDEMPOTENCY_CONFLICT",
+        "field": "reference",
+        "message": "reference already used with a different amount"
+      }
+    }
+  },
+  {
+    "step": "debit",
+    "status": 201,
+    "body": {
+      "entry": {
+        "amount": "-30.5",
+        "currency": "EUR",
+        "kind": "debit"
+      },
+      "idempotent": false
+    }
+  },
+  {
+    "step": "debit larger than the balance",
+    "status": 402,
+    "body": {
+      "error": {
+        "code": "INSUFFICIENT_BALANCE",
+        "documentation_url": "https://docs.platform.com/errors/INSUFFICIENT_BALANCE",
+        "field": "amount",
+        "message": "Balance is smaller than the amount"
+      }
+    }
+  },
+  {
+    "step": "debit of exactly the balance less a micro unit",
+    "status": 201,
+    "body": {
+      "entry": {
+        "amount": "-69.499999",
+        "currency": "EUR",
+        "kind": "debit",
+        "reference": "d2"
+      },
+      "idempotent": false
+    }
+  },
+  {
+    "step": "micro grant",
+    "status": 201,
+    "body": {
+      "entry": {
+        "amount": "0.000001",
+        "currency": "EUR",
+        "kind": "grant"
+      },
+      "idempotent": false
+    }
+  },
+  {
+    "step": "grant in another currency",
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "CURRENCY_MISMATCH",
+        "documentation_url": "https://docs.platform.com/errors/CURRENCY_MISMATCH",
+        "field": "currency",
+        "message": "wallet holds a different currency"
+      }
+    }
+  },
+  {
+    "step": "zero amount",
+    "status": 400,
+    "body": {
+      "error": {
+        "code": "VALIDATION_ERROR",
+        "documentation_url": "https://docs.platform.com/errors/VALIDATION_ERROR",
+        "field": "amount",
+        "message": "amount must be a number greater than zero"
+      }
+    }
+  },
+  {
+    "step": "wallet after postings",
+    "status": 200,
+    "body": {
+      "balance": "0.000002",
+      "currency": "EUR",
+      "customer_id": "w_main",
+      "entries": [
+        {
+          "amount": "0.000001",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "-69.499999",
+          "currency": "EUR",
+          "kind": "debit",
+          "reference": "d2"
+        },
+        {
+          "amount": "-30.5",
+          "currency": "EUR",
+          "kind": "debit"
+        },
+        {
+          "amount": "100",
+          "currency": "EUR",
+          "kind": "grant",
+          "note": "top-up",
+          "reference": "r1"
+        }
+      ]
+    }
+  },
+  {
+    "step": "debit of the last two micro units",
+    "status": 201,
+    "body": {
+      "entry": {
+        "amount": "-0.000002",
+        "currency": "EUR",
+        "kind": "debit"
+      },
+      "idempotent": false
+    }
+  },
+  {
+    "step": "debit from an empty wallet",
+    "status": 402,
+    "body": {
+      "error": {
+        "code": "INSUFFICIENT_BALANCE",
+        "documentation_url": "https://docs.platform.com/errors/INSUFFICIENT_BALANCE",
+        "field": "amount",
+        "message": "Balance is smaller than the amount"
+      }
+    }
+  },
+  {
+    "step": "wallet at zero",
+    "status": 200,
+    "body": {
+      "balance": "0",
+      "currency": "EUR",
+      "customer_id": "w_main",
+      "entries": [
+        {
+          "amount": "-0.000002",
+          "currency": "EUR",
+          "kind": "debit"
+        },
+        {
+          "amount": "0.000001",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "-69.499999",
+          "currency": "EUR",
+          "kind": "debit",
+          "reference": "d2"
+        },
+        {
+          "amount": "-30.5",
+          "currency": "EUR",
+          "kind": "debit"
+        },
+        {
+          "amount": "100",
+          "currency": "EUR",
+          "kind": "grant",
+          "note": "top-up",
+          "reference": "r1"
+        }
+      ]
+    }
+  },
+  {
+    "step": "debit before any grant",
+    "status": 402,
+    "body": {
+      "error": {
+        "code": "INSUFFICIENT_BALANCE",
+        "documentation_url": "https://docs.platform.com/errors/INSUFFICIENT_BALANCE",
+        "field": "amount",
+        "message": "Balance is smaller than the amount"
+      }
+    }
+  },
+  {
+    "step": "grant without a currency",
+    "status": 201,
+    "body": {
+      "entry": {
+        "amount": "12345678901234.123456",
+        "currency": "EUR",
+        "kind": "grant"
+      },
+      "idempotent": false
+    }
+  },
+  {
+    "step": "wallet with a large balance",
+    "status": 200,
+    "body": {
+      "balance": "12345678901234.123456",
+      "currency": "EUR",
+      "customer_id": "w_new",
+      "entries": [
+        {
+          "amount": "12345678901234.123456",
+          "currency": "EUR",
+          "kind": "grant"
+        }
+      ]
+    }
+  },
+  {
+    "step": "wallet loaded in SQL",
+    "status": 200,
+    "body": {
+      "balance": "25",
+      "currency": "SEK",
+      "customer_id": "w_sql",
+      "entries": [
+        {
+          "amount": "0.25",
+          "currency": "SEK",
+          "kind": "adjustment"
+        },
+        {
+          "amount": "-15.25",
+          "currency": "SEK",
+          "kind": "debit"
+        },
+        {
+          "amount": "40",
+          "currency": "SEK",
+          "kind": "grant",
+          "reference": "imp-1"
+        }
+      ]
+    }
+  },
+  {
+    "step": "debit after a SQL load",
+    "status": 201,
+    "body": {
+      "entry": {
+        "amount": "-25",
+        "currency": "SEK",
+        "kind": "debit"
+      },
+      "idempotent": false
+    }
+  },
+  {
+    "step": "debit beyond a SQL-loaded balance",
+    "status": 402,
+    "body": {
+      "error": {
+        "code": "INSUFFICIENT_BALANCE",
+        "documentation_url": "https://docs.platform.com/errors/INSUFFICIENT_BALANCE",
+        "field": "amount",
+        "message": "Balance is smaller than the amount"
+      }
+    }
+  },
+  {
+    "step": "grant in the SQL-loaded currency",
+    "status": 201,
+    "body": {
+      "entry": {
+        "amount": "1",
+        "currency": "SEK",
+        "kind": "grant"
+      },
+      "idempotent": false
+    }
+  },
+  {
+    "step": "wallet with more entries than a page",
+    "status": 200,
+    "body": {
+      "balance": "915",
+      "currency": "EUR",
+      "customer_id": "w_many",
+      "entries": [
+        {
+          "amount": "30",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "29.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "29",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "28.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "28",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "27.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "27",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "26.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "26",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "25.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "25",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "24.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "24",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "23.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "23",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "22.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "22",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "21.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "21",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "20.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "20",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "19.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "19",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "18.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "18",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "17.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "17",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "16.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "16",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "15.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "15",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "14.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "14",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "13.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "13",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "12.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "12",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "11.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "11",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "10.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "10",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "9.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "9",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "8.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "8",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "7.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "7",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "6.5",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "6",
+          "currency": "EUR",
+          "kind": "grant"
+        },
+        {
+          "amount": "5.5",
+          "currency": "EUR",
+          "kind": "grant"
+        }
+      ]
+    }
+  },
+  {
+    "step": "wallet with two currencies",
+    "status": 200,
+    "body": {
+      "balance": "15",
+      "currency": "USD",
+      "customer_id": "w_mixed",
+      "entries": [
+        {
+          "amount": "5",
+          "currency": "USD",
+          "kind": "grant"
+        },
+        {
+          "amount": "10",
+          "currency": "EUR",
+          "kind": "grant"
+        }
+      ]
+    }
+  },
+  {
+    "step": "grant to a two-currency wallet",
+    "status": 409,
+    "body": {
+      "error": {
+        "code": "CURRENCY_MISMATCH",
+        "documentation_url": "https://docs.platform.com/errors/CURRENCY_MISMATCH",
+        "field": "currency",
+        "message": "wallet holds a different currency"
+      }
+    }
+  },
+  {
+    "step": "decision for w_main",
+    "status": 200,
+    "body": {
+      "allow": false,
+      "reasons": [
+        {
+          "code": "wallet_empty",
+          "message": "The prepaid balance is used up"
+        }
+      ],
+      "wallet_balance": "0",
+      "wallet_currency": "EUR"
+    }
+  },
+  {
+    "step": "decision for w_new",
+    "status": 200,
+    "body": {
+      "allow": true,
+      "reasons": [],
+      "wallet_balance": "12345678901234.123456",
+      "wallet_currency": "EUR"
+    }
+  },
+  {
+    "step": "decision for w_sql",
+    "status": 200,
+    "body": {
+      "allow": true,
+      "reasons": [],
+      "wallet_balance": "1",
+      "wallet_currency": "SEK"
+    }
+  },
+  {
+    "step": "decision for w_many",
+    "status": 200,
+    "body": {
+      "allow": true,
+      "reasons": [],
+      "wallet_balance": "915",
+      "wallet_currency": "EUR"
+    }
+  },
+  {
+    "step": "decision for w_mixed",
+    "status": 200,
+    "body": {
+      "allow": true,
+      "reasons": [],
+      "wallet_balance": "15",
+      "wallet_currency": "USD"
+    }
+  },
+  {
+    "step": "decision for w_nobody",
+    "status": 200,
+    "body": {
+      "allow": true,
+      "reasons": []
+    }
+  }
+]
