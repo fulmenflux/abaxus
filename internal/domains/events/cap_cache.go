@@ -48,30 +48,50 @@ func newCapCache(ttl time.Duration, now func() time.Time, load func(context.Cont
 	return &capCache{ttl: ttl, now: now, load: load, m: map[capKey]*capEntry{}}
 }
 
+// capCacheMax bounds the number of entries. Customers without a cap are
+// cached too (as found == false), so without a bound the map would grow with
+// every (project, customer, metric) ever seen. When full, expired entries are
+// removed; if that is not enough the map is emptied, which only costs reloads.
+const capCacheMax = 100_000
+
 // admit reports whether the event may be counted. It is true when no hard cap
 // applies. An accepted event is added to the cached usage.
+//
+// A fresh entry is checked and updated under one lock acquisition; only a
+// miss releases the lock to load the cap from the database.
 func (c *capCache) admit(ctx context.Context, evt *domain.Event) (bool, CapState, error) {
 	k := capKey{evt.ProjectID, evt.Subject, evt.Type}
 	now := c.now()
 
 	c.mu.Lock()
-	e, ok := c.m[k]
-	c.mu.Unlock()
-	if !ok || !now.Before(e.expires) {
-		start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-		st, found, err := c.load(ctx, k.project, k.customer, k.metric, start)
-		if err != nil {
-			return true, CapState{}, err // fail open: a database blip must not stop billing data arriving
-		}
-		e = &capEntry{st: st, found: found, expires: now.Add(c.ttl)}
-		c.mu.Lock()
-		c.m[k] = e
-		c.mu.Unlock()
+	if e, ok := c.m[k]; ok && now.Before(e.expires) {
+		defer c.mu.Unlock()
+		return e.decide(evt)
 	}
+	c.mu.Unlock()
+
+	start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	st, found, err := c.load(ctx, k.project, k.customer, k.metric, start)
+	if err != nil {
+		return true, CapState{}, err // fail open: a database blip must not stop billing data arriving
+	}
+	e := &capEntry{st: st, found: found, expires: now.Add(c.ttl)}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.m) >= capCacheMax {
+		c.evict(now)
+	}
+	c.m[k] = e
+	return e.decide(evt)
+}
+
+// decide checks the event against the entry and adds an accepted event to the
+// usage. The caller holds c.mu.
+func (e *capEntry) decide(evt *domain.Event) (bool, CapState, error) {
 	if !e.found {
 		return true, CapState{}, nil
 	}
-
 	var delta decimal.Decimal
 	switch e.st.Aggregation {
 	case "sum":
@@ -81,12 +101,23 @@ func (c *capCache) admit(ctx context.Context, evt *domain.Event) (bool, CapState
 	default:
 		return true, e.st, nil
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if e.st.Usage.Add(delta).GreaterThan(e.st.Limit) {
+	next := e.st.Usage.Add(delta)
+	if next.GreaterThan(e.st.Limit) {
 		return false, e.st, nil
 	}
-	e.st.Usage = e.st.Usage.Add(delta)
+	e.st.Usage = next
 	return true, e.st, nil
+}
+
+// evict removes expired entries, and everything when that frees too little.
+// The caller holds c.mu.
+func (c *capCache) evict(now time.Time) {
+	for k, e := range c.m {
+		if !now.Before(e.expires) {
+			delete(c.m, k)
+		}
+	}
+	if len(c.m) >= capCacheMax*9/10 {
+		clear(c.m)
+	}
 }

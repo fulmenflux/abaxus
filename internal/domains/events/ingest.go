@@ -11,6 +11,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/eventstore"
 	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/gofiber/fiber/v2"
+	"github.com/shopspring/decimal"
 )
 
 // result is the per-event outcome of the ingest pipeline.
@@ -67,6 +68,13 @@ func (s *eventService) ingestMany(ctx context.Context, inputs []domain.EventInpu
 	// event times are ordered (aggregation "last", cursor paging).
 	ids := idgen.AcquireSeq()
 	defer ids.Release()
+	// A batch usually holds a handful of metric types: each policy is read
+	// from the shared cache once per batch, not once per event.
+	policies := make(map[string]metricPolicy, 4)
+	// Events over a hard cap are refused unless they are already stored (a
+	// retry of an event that was counted). They wait here, in input order,
+	// and are checked with one lookup after the loop instead of a query each.
+	var capped []cappedEvent
 	for i := range inputs {
 		ev, apiErr := validateInput(inputs[i], projectID, now)
 		if apiErr != nil {
@@ -75,10 +83,14 @@ func (s *eventService) ingestMany(ctx context.Context, inputs []domain.EventInpu
 		}
 		ev.Seq = ids.Next()
 		evt := &ev
-		pol, err := s.policies.get(ctx, projectID, evt.Type)
-		if err != nil {
-			out[i] = result{err: &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to load metric policy"}}
-			continue
+		pol, ok := policies[evt.Type]
+		if !ok {
+			var err error
+			if pol, err = s.policies.get(ctx, projectID, evt.Type); err != nil {
+				out[i] = result{err: &domain.APIError{Code: "INTERNAL_ERROR", Message: "Failed to load metric policy"}}
+				continue
+			}
+			policies[evt.Type] = pol
 		}
 		if apiErr := s.applyPolicy(ctx, evt, pol, now, &out[i]); apiErr != nil {
 			out[i] = result{err: apiErr}
@@ -88,15 +100,15 @@ func (s *eventService) ingestMany(ctx context.Context, inputs []domain.EventInpu
 			continue
 		}
 		if s.caps != nil {
-			if ok, st, err := s.caps.admit(ctx, evt); err == nil && !ok && !s.alreadyStored(ctx, evt) {
-				out[i] = result{err: &domain.APIError{Code: CapCode, Field: "subject",
-					Message: fmt.Sprintf("customer %s is at its hard cap of %s for %s this month", evt.Subject, st.Limit.String(), evt.Type)}}
-				s.count(evt.Type, "capped")
-				continue
+			if ok, st, err := s.caps.admit(ctx, evt); err == nil && !ok {
+				capped = append(capped, cappedEvent{at: len(evts), limit: st.Limit})
 			}
 		}
 		evts = append(evts, ev)
 		idx = append(idx, i)
+	}
+	if len(capped) > 0 {
+		evts, idx = s.refuseCapped(ctx, evts, idx, capped, out)
 	}
 	if len(evts) == 0 {
 		return out
@@ -206,12 +218,49 @@ func errorStatus(code string) int {
 // alreadyStored reports whether the event's identity is already known. A cap
 // must refuse new usage, not a producer's retry of an event that was accepted
 // before the cap was reached: that retry is answered "duplicate" as always.
-func (s *eventService) alreadyStored(ctx context.Context, evt *domain.Event) bool {
-	ref := eventstore.KeyRef{ProjectID: evt.ProjectID, Source: evt.Source, ID: evt.ID}
-	known, err := s.repo.LookupKeys(ctx, []eventstore.KeyRef{ref})
-	if err != nil {
-		return false
+// cappedEvent is an event the hard cap refused, pending the check whether it
+// is already stored. at is its position in the batch's evts.
+type cappedEvent struct {
+	at    int
+	limit decimal.Decimal
+}
+
+// refuseCapped answers the capped events that are not already stored with
+// the cap error and removes them from the batch, keeping the order of the
+// rest. An already stored event stays: the sink answers it as a duplicate,
+// and a retry of a counted event is never refused. One lookup covers all of
+// them. If the lookup fails, they are refused: the cap holds.
+func (s *eventService) refuseCapped(ctx context.Context, evts []domain.Event, idx []int, capped []cappedEvent, out []result) ([]domain.Event, []int) {
+	refs := make([]eventstore.KeyRef, len(capped))
+	for j, c := range capped {
+		e := &evts[c.at]
+		refs[j] = eventstore.KeyRef{ProjectID: e.ProjectID, Source: e.Source, ID: e.ID}
 	}
-	_, ok := known[ref]
-	return ok
+	known, err := s.repo.LookupKeys(ctx, refs)
+	if err != nil {
+		known = nil
+	}
+	refused := make(map[int]bool, len(capped))
+	for j, c := range capped {
+		if _, stored := known[refs[j]]; stored {
+			continue
+		}
+		e := &evts[c.at]
+		out[idx[c.at]] = result{err: &domain.APIError{Code: CapCode, Field: "subject",
+			Message: fmt.Sprintf("customer %s is at its hard cap of %s for %s this month", e.Subject, c.limit.String(), e.Type)}}
+		s.count(e.Type, "capped")
+		refused[c.at] = true
+	}
+	if len(refused) == 0 {
+		return evts, idx
+	}
+	k := 0
+	for j := range evts {
+		if refused[j] {
+			continue
+		}
+		evts[k], idx[k] = evts[j], idx[j]
+		k++
+	}
+	return evts[:k], idx[:k]
 }
