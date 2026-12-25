@@ -11,7 +11,7 @@ func NewNoopSubscriber() Subscriber {
 	return &noopSubscriber{}
 }
 
-func (s *noopSubscriber) Subscribe(ctx context.Context, _ func(context.Context, IngestMessage) error) error {
+func (s *noopSubscriber) Subscribe(ctx context.Context, _ IngestHandler) error {
 	<-ctx.Done()
 	return nil
 }

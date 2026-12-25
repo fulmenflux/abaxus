@@ -51,43 +51,79 @@ func NewKafkaSubscriber(brokers, topic, consumerGroup string) Subscriber {
 	return &kafkaSubscriber{reader: reader, dlqWriter: dlqWriter}
 }
 
+const (
+	// kafkaMaxBatch is the most messages handed to the handler at once: one
+	// IngestBatch call and one offset commit for all of them.
+	kafkaMaxBatch = 500
+	// kafkaLinger is how long a batch waits for more messages after the
+	// first. Messages already buffered by the reader arrive at once, so a
+	// busy topic fills batches, and a quiet one adds at most this latency.
+	kafkaLinger = 10 * time.Millisecond
+)
+
 // Subscribe drives the message loop until ctx is cancelled.
-func (s *kafkaSubscriber) Subscribe(ctx context.Context, handler func(ctx context.Context, msg IngestMessage) error) error {
+//
+// It used to fetch, ingest and commit one message at a time, so one
+// consumer paid a group-commit wait and a broker round trip per event (audit
+// R-05). It now collects up to kafkaMaxBatch messages, hands them to handler
+// in one call and commits once, after handler has returned.
+func (s *kafkaSubscriber) Subscribe(ctx context.Context, handler IngestHandler) error {
+	batch := make([]kafka.Message, 0, kafkaMaxBatch)
+	msgs := make([]IngestMessage, 0, kafkaMaxBatch)
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-
-		fetchCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		km, err := s.reader.FetchMessage(fetchCtx)
-		cancel()
-
-		if err != nil {
-			// Timeout or parent ctx done — loop back to check ctx.Err().
-			continue
+		batch = s.fetchBatch(ctx, batch[:0])
+		if len(batch) == 0 {
+			continue // timeout or ctx done: loop back to check ctx.Err()
 		}
 
-		msg := IngestMessage{
-			ID:      fmt.Sprintf("%d:%d", km.Partition, km.Offset),
-			Payload: km.Value,
-		}
-
-		if handlerErr := handler(ctx, msg); handlerErr != nil {
-			// Route to DLQ; best-effort — if DLQ write fails, commit anyway
-			// to avoid a poison-pill loop on the main topic.
-			_ = s.dlqWriter.WriteMessages(ctx, kafka.Message{
-				Key:   km.Key,
-				Value: km.Value,
+		msgs = msgs[:0]
+		for _, km := range batch {
+			msgs = append(msgs, IngestMessage{
+				ID:      fmt.Sprintf("%d:%d", km.Partition, km.Offset),
+				Payload: km.Value,
 			})
 		}
+		errs := handler(ctx, msgs)
+		for i, km := range batch {
+			if i < len(errs) && errs[i] != nil {
+				// Route to DLQ; best-effort — if the DLQ write fails, commit
+				// anyway to avoid a poison-pill loop on the main topic.
+				_ = s.dlqWriter.WriteMessages(ctx, kafka.Message{Key: km.Key, Value: km.Value})
+			}
+		}
 
-		// Commit offset regardless of handler outcome so the message is not
+		// Commit offsets regardless of handler outcome so messages are not
 		// redelivered. Failed messages are available in the DLQ for inspection.
-		if commitErr := s.reader.CommitMessages(ctx, km); commitErr != nil && ctx.Err() == nil {
-			// Non-fatal: the offset will be re-committed on the next poll cycle.
+		if commitErr := s.reader.CommitMessages(ctx, batch...); commitErr != nil && ctx.Err() == nil {
+			// Non-fatal: the offsets are committed with the next batch.
 			_ = commitErr
 		}
 	}
+}
+
+// fetchBatch waits up to 500 ms for a first message, then takes what arrives
+// within kafkaLinger, up to kafkaMaxBatch messages.
+func (s *kafkaSubscriber) fetchBatch(ctx context.Context, batch []kafka.Message) []kafka.Message {
+	first, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	km, err := s.reader.FetchMessage(first)
+	cancel()
+	if err != nil {
+		return batch
+	}
+	batch = append(batch, km)
+	linger, cancel := context.WithTimeout(ctx, kafkaLinger)
+	defer cancel()
+	for len(batch) < kafkaMaxBatch {
+		km, err := s.reader.FetchMessage(linger)
+		if err != nil {
+			break
+		}
+		batch = append(batch, km)
+	}
+	return batch
 }
 
 // Close releases the reader and DLQ writer.
