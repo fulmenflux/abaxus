@@ -72,3 +72,35 @@ func (s *E2ESuite) TestMigrationsRerunIsSafe() {
 		)`).Scan(&isPartitioned))
 	assert.True(t, isPartitioned, "events must remain a partitioned table across restarts")
 }
+
+// usage_aggregates keeps exactly one B-tree on (project_id, customer_id,
+// metric_key, period_start): the primary key. The duplicate index is dropped
+// on a database that has it (an upgrade) and never created again.
+func (s *E2ESuite) TestUsageAggregatesHasNoDuplicateIndex() {
+	t := s.T()
+	indexes := func() []string {
+		rows, err := s.db.Query(s.ctx, `SELECT indexname FROM pg_indexes WHERE tablename = 'usage_aggregates' ORDER BY indexname`)
+		require.NoError(t, err)
+		defer rows.Close()
+		var names []string
+		for rows.Next() {
+			var n string
+			require.NoError(t, rows.Scan(&n))
+			names = append(names, n)
+		}
+		require.NoError(t, rows.Err())
+		return names
+	}
+	assert.Equal(t, []string{"usage_aggregates_pkey"}, indexes())
+
+	// An older database still has the index; the next start removes it.
+	_, err := s.db.Exec(s.ctx, `CREATE INDEX idx_usage_agg_project ON usage_aggregates (project_id, customer_id, metric_key, period_start)`)
+	require.NoError(t, err)
+	require.NoError(t, migrations.Run(s.ctx, s.db))
+	assert.Equal(t, []string{"usage_aggregates_pkey"}, indexes())
+
+	var pk string
+	require.NoError(t, s.db.QueryRow(s.ctx,
+		`SELECT pg_get_indexdef('usage_aggregates_pkey'::regclass)`).Scan(&pk))
+	assert.Contains(t, pk, "(project_id, customer_id, metric_key, period_start)")
+}

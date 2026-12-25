@@ -82,6 +82,9 @@ const (
 	// working on an instance that resolved it before (security.api_key_cache_seconds).
 	DefaultAPIKeyCacheSeconds = 5
 
+	// DefaultDBMaxConns is the default connection pool size (database.max_conns).
+	DefaultDBMaxConns = 20
+
 	// Late-event policies (ADR-002): govern events whose `time` falls in a
 	// billing period (calendar month) earlier than the current one.
 	LateEventAcceptIntoOpenPeriod = "accept_into_open_period"
@@ -149,6 +152,11 @@ type DatabaseConfig struct {
 	// URL is the libpq-style connection string, e.g.
 	// "postgres://user:pass@host:5432/db?sslmode=disable".
 	URL string `yaml:"url"`
+	// MaxConns is the size of the connection pool, shared by the group-commit
+	// flushers, the sink and queue workers and every request. Default
+	// DefaultDBMaxConns; the metric billing_db_pool_empty_acquires_total
+	// shows when it is too small.
+	MaxConns int `yaml:"max_conns"`
 }
 
 // SecurityConfig holds authentication and encryption credentials.
@@ -342,6 +350,7 @@ type Config struct {
 // YAML or env values overlay these at load time.
 func defaults() Config {
 	return Config{
+		Database: DatabaseConfig{MaxConns: DefaultDBMaxConns},
 		Security: SecurityConfig{APIKeyCacheSeconds: DefaultAPIKeyCacheSeconds},
 		Server: ServerConfig{
 			Port:        DefaultPort,

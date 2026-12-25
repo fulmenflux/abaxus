@@ -430,7 +430,6 @@ END $$;
 -- audit_logs.project_id/index are added further down, after audit_logs is created
 -- (this migration previously referenced audit_logs here before its CREATE TABLE
 -- ran, which fails on a fresh database — fixed as part of the ADR-005 migration).
-CREATE INDEX IF NOT EXISTS idx_usage_agg_project       ON usage_aggregates (project_id, customer_id, metric_key, period_start);
 CREATE INDEX IF NOT EXISTS idx_customers_project       ON customers (project_id, status);
 CREATE INDEX IF NOT EXISTS idx_subscriptions_project   ON subscriptions (project_id, customer_id);
 CREATE INDEX IF NOT EXISTS idx_invoices_project        ON invoices (project_id, customer_id);
@@ -818,6 +817,15 @@ BEGIN
     END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS idx_payment_methods_project_customer ON payment_methods (project_id, customer_id);
+
+-- idx_usage_agg_project duplicated the primary key of usage_aggregates column
+-- for column, so every group commit maintained two identical B-trees on the
+-- most written table besides events (audit D-01). pg_stat_user_indexes showed
+-- no scans of it under the benchmark (knowledge/performance/benchmarks/00-baseline);
+-- the primary key serves every lookup it could. To restore it:
+--   CREATE INDEX CONCURRENTLY idx_usage_agg_project
+--     ON usage_aggregates (project_id, customer_id, metric_key, period_start);
+DROP INDEX IF EXISTS idx_usage_agg_project;
 `
 
 // Run executes all DDL migrations idempotently.
