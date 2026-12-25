@@ -109,35 +109,59 @@ func (s *invoiceService) BulkCreate(ctx context.Context, cutoff time.Time) (doma
 	if err != nil {
 		return result, err
 	}
+	// What used to be read customer by customer (open invoice, active
+	// subscriptions, their start dates, last invoiced period, existing
+	// invoice for the key) is read for all customers in a few statements.
+	inputs, err := s.repo.BulkInvoicingInputs(ctx)
+	if err != nil {
+		return result, err
+	}
+	bulkKey := func(customerID string, subs []SubscriptionStart) string {
+		sorted := make([]string, len(subs))
+		for i, sub := range subs {
+			sorted[i] = sub.ID
+		}
+		sort.Strings(sorted)
+		return fmt.Sprintf("bulk_%s_%s_%s", customerID, strings.Join(sorted, "+"), cutoff.Format("2006-01"))
+	}
+	var keys []string
+	for _, customerID := range customerIDs {
+		if subs := inputs.Subscriptions[customerID]; !inputs.OutstandingIssued[customerID] && len(subs) > 0 {
+			keys = append(keys, bulkKey(customerID, subs))
+		}
+	}
+	existing, err := s.repo.ExistingIdempotencyKeys(ctx, keys)
+	if err != nil {
+		return result, err
+	}
 
 	for _, customerID := range customerIDs {
-		hasIssued, _ := s.repo.HasOutstandingIssuedInvoice(ctx, customerID)
-		if hasIssued {
+		if inputs.OutstandingIssued[customerID] {
 			result.SkippedExisting++
 			continue
 		}
 
-		subIDs, err := s.repo.ListActiveSubscriptionIDsForCustomer(ctx, customerID)
-		if err != nil {
-			result.Errors = append(result.Errors, domain.BulkInvoiceError{CustomerID: customerID, Error: err.Error()})
+		subs := inputs.Subscriptions[customerID]
+		if len(subs) == 0 {
 			continue
 		}
-		if len(subIDs) == 0 {
-			continue
+		subIDs := make([]string, len(subs))
+		for i, sub := range subs {
+			subIDs[i] = sub.ID
 		}
 
-		periodStart, err := s.derivePeriodStart(ctx, customerID, subIDs)
-		if err != nil {
-			result.Errors = append(result.Errors, domain.BulkInvoiceError{CustomerID: customerID, Error: err.Error()})
-			continue
+		periodStart, found := inputs.LastPeriodEnd[customerID]
+		if !found {
+			periodStart = subs[0].StartDate
+			for _, sub := range subs[1:] {
+				if sub.StartDate.Before(periodStart) {
+					periodStart = sub.StartDate
+				}
+			}
 		}
 
-		sorted := append([]string(nil), subIDs...)
-		sort.Strings(sorted)
-		idempKey := fmt.Sprintf("bulk_%s_%s_%s",
-			customerID, strings.Join(sorted, "+"), cutoff.Format("2006-01"))
-
-		if _, err := s.repo.GetByIdempotencyKey(ctx, idempKey); err == nil {
+		idempKey := bulkKey(customerID, subs)
+		if existing[idempKey] {
 			result.SkippedExisting++
 			continue
 		}
@@ -383,6 +407,18 @@ func (s *invoiceService) runAutoInvoicingImpl(ctx context.Context) error {
 		return err
 	}
 	now := time.Now().UTC()
+	// Which (subscription, month) pairs are already invoiced, for all
+	// subscriptions at once: the loop below used to ask once per month of each
+	// subscription's history, on every run.
+	var keys []string
+	for _, sub := range subs {
+		forEachDueMonth(sub, now, func(periodStart time.Time) { keys = append(keys, autoKey(sub.ID, periodStart)) })
+	}
+	invoiced, err := s.repo.ExistingIdempotencyKeys(ctx, keys)
+	if err != nil {
+		s.log.Error().Err(err).Msg("invoice worker: failed to read existing invoices")
+		return err
+	}
 	for _, sub := range subs {
 		// The worker has no request: act inside the subscription's own project, so invoices are numbered
 		// in that project's series and customer ids resolve there.
@@ -396,8 +432,8 @@ func (s *invoiceService) runAutoInvoicingImpl(ctx context.Context) error {
 			if sub.EndDate != nil && sub.EndDate.Before(periodStart) {
 				break
 			}
-			idempotencyKey := fmt.Sprintf("auto_%s_%s", sub.ID, periodStart.Format("2006-01"))
-			if _, err := s.repo.GetByIdempotencyKey(ctx, idempotencyKey); err == nil {
+			idempotencyKey := autoKey(sub.ID, periodStart)
+			if invoiced[idempotencyKey] {
 				periodStart = periodEnd
 				continue
 			}
@@ -450,6 +486,28 @@ func (s *invoiceService) runAutoInvoicingImpl(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// autoKey is the idempotency key of the auto invoice of a subscription's month.
+func autoKey(subID string, periodStart time.Time) string {
+	return fmt.Sprintf("auto_%s_%s", subID, periodStart.Format("2006-01"))
+}
+
+// forEachDueMonth calls f with the start of every month of sub that has ended
+// by now, the months the auto-invoicing loop visits.
+func forEachDueMonth(sub ActiveSubscriptionRow, now time.Time, f func(periodStart time.Time)) {
+	periodStart := time.Date(sub.StartDate.Year(), sub.StartDate.Month(), 1, 0, 0, 0, 0, time.UTC)
+	for {
+		periodEnd := periodStart.AddDate(0, 1, 0)
+		if !periodEnd.Before(now) && !periodEnd.Equal(now) {
+			return
+		}
+		if sub.EndDate != nil && sub.EndDate.Before(periodStart) {
+			return
+		}
+		f(periodStart)
+		periodStart = periodEnd
+	}
 }
 
 func (s *invoiceService) derivePeriodStart(ctx context.Context, customerID string, subIDs []string) (time.Time, error) {
