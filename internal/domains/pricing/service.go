@@ -7,7 +7,6 @@ import (
 	"github.com/abaxus/abaxus-api/internal/projectctx"
 	"time"
 
-	"github.com/abaxus/abaxus-api/internal/aggregation"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/jackc/pgx/v5"
@@ -89,6 +88,7 @@ func Compute(ctx context.Context, db *pgxpool.Pool, req domain.CalculateRequest)
 	var lineItems []domain.LineItem
 	totalAmount := decimal.Zero
 
+	usage := planUsage(ctx, db, plan.Charges, sub.CustomerID, sub.ID, periodStart, periodEnd)
 	for _, charge := range plan.Charges {
 		if override, ok := overrides[charge.Key]; ok {
 			charge.Properties = override
@@ -96,25 +96,7 @@ func Compute(ctx context.Context, db *pgxpool.Pool, req domain.CalculateRequest)
 
 		var usageVal decimal.Decimal
 		if charge.Model != "flat_fee" {
-			var aggType string
-			_ = db.QueryRow(ctx,
-				`SELECT aggregation_type FROM metrics WHERE key = $1 AND ($2 = '' OR project_id = $2)`, charge.MetricKey, projectctx.From(ctx),
-			).Scan(&aggType)
-			if aggType == "" {
-				aggType = string(aggregation.Sum)
-			}
-
-			r, err := aggregation.ParseSQL(aggType, db).Aggregate(ctx, aggregation.AggregateParams{
-				ProjectID:      projectctx.From(ctx),
-				CustomerID:     sub.CustomerID,
-				SubscriptionID: sub.ID,
-				MetricKey:      charge.MetricKey,
-				PeriodStart:    periodStart,
-				PeriodEnd:      periodEnd,
-			})
-			if err == nil {
-				usageVal = r.Value
-			}
+			usageVal = usage[charge.MetricKey].value
 		}
 
 		li, err := calculateCharge(charge, usageVal)

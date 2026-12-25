@@ -8,7 +8,6 @@ import (
 	"github.com/abaxus/abaxus-api/internal/projectctx"
 	"time"
 
-	"github.com/abaxus/abaxus-api/internal/aggregation"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/jackc/pgx/v5"
@@ -108,6 +107,7 @@ func ForecastSpend(ctx context.Context, db *pgxpool.Pool, subscriptionID string,
 		f.Confidence = "low"
 	}
 
+	planned := planUsage(ctx, db, plan.Charges, sub.CustomerID, sub.ID, start, end)
 	for _, charge := range plan.Charges {
 		if o, ok := overrides[charge.Key]; ok {
 			charge.Properties = o
@@ -115,19 +115,12 @@ func ForecastSpend(ctx context.Context, db *pgxpool.Pool, subscriptionID string,
 		line := ForecastLine{ChargeKey: charge.Key, MetricKey: charge.MetricKey, Model: charge.Model, Method: "none"}
 		usage, projected := decimal.Zero, decimal.Zero
 		if charge.Model != "flat_fee" {
-			var aggType string
-			_ = db.QueryRow(ctx, `SELECT aggregation_type FROM metrics WHERE key = $1 AND ($2 = '' OR project_id = $2)`, charge.MetricKey, projectctx.From(ctx)).Scan(&aggType)
-			if aggType == "" {
-				aggType = string(aggregation.Sum)
+			u := planned[charge.MetricKey]
+			if u.err != nil {
+				return nil, fmt.Errorf("usage of %s: %w", charge.MetricKey, u.err)
 			}
-			r, err := aggregation.ParseSQL(aggType, db).Aggregate(ctx, aggregation.AggregateParams{
-				ProjectID: projectctx.From(ctx), CustomerID: sub.CustomerID, SubscriptionID: sub.ID,
-				MetricKey: charge.MetricKey, PeriodStart: start, PeriodEnd: end,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("usage of %s: %w", charge.MetricKey, err)
-			}
-			usage = r.Value
+			aggType := u.aggType
+			usage = u.value
 			projected, line.Method = project(aggType, usage, f.ElapsedFraction)
 			if line.Method == "hold" {
 				f.Notes = append(f.Notes, fmt.Sprintf("%s is a %s metric: its value so far is assumed to stay.", charge.MetricKey, aggType))

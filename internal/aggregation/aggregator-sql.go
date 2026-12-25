@@ -48,13 +48,23 @@ func (i implSQL) Ingest(ctx context.Context, event domain.Event) (bool, error) {
 // events belonging to that subscription.
 func (i implSQL) Aggregate(ctx context.Context, p AggregateParams) (AggregateResult, error) {
 	var res AggregateResult
-	expr := sqlFor(i.t)
+	query, args := AggregateQuery(i.t, p)
+	err := i.db.QueryRow(ctx, query, args...).Scan(&res.Value, &res.EventCount)
+	if err != nil {
+		res.Value = decimal.Zero
+	}
+	return res, err
+}
 
+// AggregateQuery returns the statement Aggregate runs for t and p, and its
+// arguments. It scans to (value, event count). Callers that aggregate several
+// metrics send these statements together in one pgx batch.
+func AggregateQuery(t Type, p AggregateParams) (string, []any) {
 	query := fmt.Sprintf(
 		`SELECT COALESCE(%s, 0), COUNT(*) FROM events
 		 WHERE subject = $1 AND type = $2
 		   AND event_time >= $3 AND event_time < $4`,
-		expr)
+		sqlFor(t))
 	args := []any{p.CustomerID, p.MetricKey, p.PeriodStart, p.PeriodEnd}
 	if p.SubscriptionID != "" {
 		args = append(args, p.SubscriptionID)
@@ -64,12 +74,7 @@ func (i implSQL) Aggregate(ctx context.Context, p AggregateParams) (AggregateRes
 		args = append(args, p.ProjectID)
 		query += fmt.Sprintf(` AND project_id = $%d`, len(args))
 	}
-
-	err := i.db.QueryRow(ctx, query, args...).Scan(&res.Value, &res.EventCount)
-	if err != nil {
-		res.Value = decimal.Zero
-	}
-	return res, err
+	return query, args
 }
 
 // sqlFor returns the SQL expression for t, defaulting to SUM(value) for unknown types.
