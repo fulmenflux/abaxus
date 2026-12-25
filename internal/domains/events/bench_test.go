@@ -127,3 +127,18 @@ func BenchmarkLogSinkSubmit1000(b *testing.B) {
 type nopPub struct{}
 
 func (nopPub) Publish(_ context.Context, _ []domain.Event) error { return nil }
+
+// BenchmarkCapAdmitHit is the per-event cap check with the cap cached, from
+// many goroutines: one lock acquisition per event since step 8.
+func BenchmarkCapAdmitHit(b *testing.B) {
+	c := newCapCache(time.Hour, time.Now, func(context.Context, string, string, string, time.Time) (CapState, bool, error) {
+		return CapState{Limit: decimal.NewFromInt(1 << 62), Aggregation: "sum"}, true, nil
+	})
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		e := domain.Event{ProjectID: "p", Subject: "c", Type: "m", Data: domain.EventData{Value: decimal.NewFromInt(1)}}
+		for pb.Next() {
+			_, _, _ = c.admit(context.Background(), &e)
+		}
+	})
+}
