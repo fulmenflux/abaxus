@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/shopspring/decimal"
 )
 
@@ -27,9 +28,13 @@ func sampleInput(i int) domain.EventInput {
 func BenchmarkValidateInput(b *testing.B) {
 	in := sampleInput(1)
 	now := time.Now().UTC()
+	ids := idgen.AcquireSeq() // the seq is assigned next to validation, as in ingestMany
+	defer ids.Release()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_, _ = validateInput(in, "proj_1", now)
+		e, _ := validateInput(in, "proj_1", now)
+		e.Seq = ids.Next()
+		_ = e
 	}
 }
 
@@ -57,12 +62,16 @@ func BenchmarkIngestManyValidate1000(b *testing.B) {
 	now := time.Now().UTC()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		// As ingestMany does: one presized slice, events validated into it.
+		// As ingestMany does: one presized slice, events validated into it,
+		// seq from one Seq per batch.
 		evts := make([]domain.Event, 0, len(ins))
+		ids := idgen.AcquireSeq()
 		for _, in := range ins {
 			e, _ := validateInput(in, "proj_1", now)
+			e.Seq = ids.Next()
 			evts = append(evts, e)
 		}
+		ids.Release()
 		_ = evts
 	}
 }

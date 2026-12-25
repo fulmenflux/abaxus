@@ -9,6 +9,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/config"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/eventstore"
+	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -62,12 +63,17 @@ func (s *eventService) ingestMany(ctx context.Context, inputs []domain.EventInpu
 
 	evts := make([]domain.Event, 0, len(inputs))
 	idx := make([]int, 0, len(inputs)) // evts[k] came from inputs[idx[k]]
+	// One Seq per batch: seq increases in input order, which is how equal
+	// event times are ordered (aggregation "last", cursor paging).
+	ids := idgen.AcquireSeq()
+	defer ids.Release()
 	for i := range inputs {
 		ev, apiErr := validateInput(inputs[i], projectID, now)
 		if apiErr != nil {
 			out[i] = result{err: apiErr}
 			continue
 		}
+		ev.Seq = ids.Next()
 		evt := &ev
 		pol, err := s.policies.get(ctx, projectID, evt.Type)
 		if err != nil {

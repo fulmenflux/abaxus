@@ -8,6 +8,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/container"
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/eventstore"
+	"github.com/abaxus/abaxus-api/internal/idgen"
 	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/abaxus/abaxus-api/internal/observability"
 	"github.com/gofiber/fiber/v2"
@@ -119,12 +120,15 @@ func (s *eventService) Backfill(ctx context.Context, inputs []domain.EventInput)
 
 	evts := make([]domain.Event, 0, len(inputs))
 	idx := make([]int, 0, len(inputs)) // evts[k] came from inputs[idx[k]]
+	ids := idgen.AcquireSeq()          // seq in input order, as in ingestMany
+	defer ids.Release()
 	for i := range inputs {
 		evt, apiErr := validateInput(inputs[i], projectID, now)
 		if apiErr != nil {
 			results[i] = domain.BatchItemResult{Index: i, Status: fiber.StatusBadRequest, Error: apiErr}
 			continue
 		}
+		evt.Seq = ids.Next()
 		evts = append(evts, evt)
 		idx = append(idx, i)
 	}

@@ -26,3 +26,12 @@ func BenchmarkHashKey(b *testing.B) {
 		_ = HashKey("some-api-key-token-xxxxxxxxxxxxxxxxxxxxxxxx")
 	}
 }
+
+func BenchmarkSeqNext(b *testing.B) {
+	s := AcquireSeq()
+	defer s.Release()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = s.Next()
+	}
+}

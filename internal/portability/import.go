@@ -114,10 +114,14 @@ func Import(ctx context.Context, db *pgxpool.Pool, targetProject string, b *Bund
 		return nil
 	}
 
+	// One Seq for the whole bundle: events keep the bundle's order in seq,
+	// which breaks ties between equal event times (aggregation "last").
+	ids := idgen.AcquireSeq()
+	defer ids.Release()
 	for _, rec := range b.Records {
 		switch rec.Kind {
 		case KindEvent:
-			ev, err := decodeEvent(rec.Data, targetProject)
+			ev, err := decodeEvent(rec.Data, targetProject, ids)
 			if err != nil {
 				return rep, err
 			}
@@ -240,7 +244,7 @@ func importCounter(ctx context.Context, tx pgx.Tx, raw json.RawMessage, project 
 	return inserted, err
 }
 
-func decodeEvent(raw json.RawMessage, project string) (domain.Event, error) {
+func decodeEvent(raw json.RawMessage, project string, ids *idgen.Seq) (domain.Event, error) {
 	var r struct {
 		Seq        string          `json:"seq"`
 		ID         string          `json:"id"`
@@ -265,7 +269,7 @@ func decodeEvent(raw json.RawMessage, project string) (domain.Event, error) {
 	// identity (project, source, id): a fresh one avoids a clash with the same
 	// event already imported into another project here.
 	ev := domain.Event{
-		Seq: idgen.NewULID(), ID: r.ID, Source: r.Source, SpecVersion: r.Spec, Type: r.Type, Subject: r.Subject,
+		Seq: ids.Next(), ID: r.ID, Source: r.Source, SpecVersion: r.Spec, Type: r.Type, Subject: r.Subject,
 		Time: r.EventTime, ReceivedAt: r.ReceivedAt, ProjectID: project,
 		Data: domain.EventData{Value: v, Properties: nonNull(r.Properties)},
 	}
