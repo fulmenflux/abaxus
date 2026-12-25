@@ -76,8 +76,12 @@ func (l *logSink) submit(ctx context.Context, evts []domain.Event) ([]sinkOutcom
 	return out, nil
 }
 
+// hintKey is project, a zero byte and the identity, built in a stack buffer so
+// that the returned string is the only allocation.
 func hintKey(e *domain.Event) string {
-	return e.ProjectID + "\x00" + string(eventstore.IdentityKey(e.Source, e.ID))
+	var buf [96]byte
+	k := append(append(buf[:0], e.ProjectID...), 0)
+	return string(eventstore.AppendIdentityKey(k, e.Source, e.ID))
 }
 
 // ── recent-keys hint ─────────────────────────────────────────────────────────
