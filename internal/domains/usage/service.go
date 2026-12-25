@@ -11,6 +11,7 @@ import (
 	"github.com/abaxus/abaxus-api/internal/domain"
 	"github.com/abaxus/abaxus-api/internal/export"
 	"github.com/abaxus/abaxus-api/internal/idgen"
+	"github.com/abaxus/abaxus-api/internal/middleware"
 	"github.com/abaxus/abaxus-api/internal/webhooks"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -47,6 +48,7 @@ func Compute(ctx context.Context, repo UsageRepository, db *pgxpool.Pool, custom
 	// aggregation.ParseSQL requires an Executor (pgxpool satisfies this interface).
 	agg := aggregation.ParseSQL(aggType, db)
 	aggResult, err := agg.Aggregate(ctx, aggregation.AggregateParams{
+		ProjectID:      middleware.ProjectIDFromContext(ctx),
 		CustomerID:     customerID,
 		SubscriptionID: subscriptionID,
 		MetricKey:      metricKey,
@@ -94,6 +96,7 @@ func Verify(ctx context.Context, repo UsageRepository, db *pgxpool.Pool, custome
 	for _, row := range rows {
 		agg := aggregation.ParseSQL(row.AggregationType, db)
 		result, err := agg.Aggregate(ctx, aggregation.AggregateParams{
+			ProjectID:   row.ProjectID,
 			CustomerID:  row.CustomerID,
 			MetricKey:   row.MetricKey,
 			PeriodStart: row.PeriodStart,

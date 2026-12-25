@@ -58,6 +58,10 @@ type Executor interface {
 
 // AggregateParams holds the parameters for an aggregation query.
 type AggregateParams struct {
+	// ProjectID scopes the aggregate to one project. A customer id and a metric
+	// key are unique only inside a project, so every caller that knows the
+	// project must set it; empty means all projects (master key, no project).
+	ProjectID      string
 	CustomerID     string
 	SubscriptionID string // optional — omit to aggregate across all subscriptions
 	MetricKey      string
