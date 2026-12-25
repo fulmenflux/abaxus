@@ -5,10 +5,15 @@ package test
 // boolean/limit/custom merge rules → exceeded detection → /check endpoint.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"time"
+
+	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/abaxus/abaxus-api/internal/domains/entitlements"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -484,6 +489,56 @@ func (s *E2ESuite) TestEntitlements_BooleanLimitCustomMerge() {
 		for _, feature := range []string{"sso", "analytics", "api_calls_limit"} {
 			resp := checkEnt(custNone.ID, feature)
 			assert.False(t, resp.Granted, "feature %q must not be granted for no-sub customer", feature)
+		}
+	})
+
+	// Two subscriptions to the same plan version grant its limit once, as the
+	// resolve endpoint does: the check reads the definitions of the customer's
+	// plan versions as a set (IN subquery), not one copy per subscription.
+	s.Run("same_plan_twice_check_counts_limit_once", func() {
+		var cust customerResp
+		s.post("/v1/customers", map[string]any{"name": "Same Plan Twice", "billing": creds("twice")}, &cust)
+		require.NotEmpty(t, cust.ID)
+		var sub subResp
+		s.post("/v1/subscriptions", map[string]any{"customer_id": cust.ID, "plan_id": planBase.ID, "start_date": startDate}, &sub)
+		require.NotEmpty(t, sub.ID)
+		// The API refuses a second subscription to the same plan; an import
+		// or a direct write is not checked, so make one by copying the row.
+		_, err := s.db.Exec(context.Background(), `
+			INSERT INTO subscriptions (id, customer_id, plan_id, plan_version, start_date, overrides, billing_anchor, status, project_id)
+			SELECT id || '-copy', customer_id, plan_id, plan_version, start_date, overrides, billing_anchor, status, project_id
+			  FROM subscriptions WHERE id = $1`, sub.ID)
+		require.NoError(t, err)
+		check := checkEnt(cust.ID, "api_calls_limit")
+		assert.True(t, check.Granted)
+		require.NotNil(t, check.Remaining)
+		assert.Equal(t, float64(50), *check.Remaining, "BASE's limit of 50, once")
+
+		resolved := findEnt(getEntitlements(cust.ID).Entitlements, "api_calls_limit")
+		require.NotNil(t, resolved)
+		require.NotNil(t, resolved.Remaining)
+		assert.Equal(t, *resolved.Remaining, *check.Remaining, "check agrees with resolve")
+
+		// Golden: the one-statement read returns exactly the definitions of the
+		// two-step read, for every customer shape of this test.
+		repo := entitlements.NewPostgresRepository(s.db)
+		ctx := context.Background()
+		for _, id := range []string{custSingle.ID, custDual.ID, custNone.ID, cust.ID} {
+			subs, err := repo.ListActiveSubscriptions(ctx, id)
+			require.NoError(t, err)
+			keys := make([]entitlements.PlanKey, len(subs))
+			for i, sb := range subs {
+				keys[i] = entitlements.PlanKey{PlanID: sb.PlanID, PlanVersion: sb.PlanVersion}
+			}
+			want, err := repo.ListDefinitionsForPlans(ctx, keys)
+			require.NoError(t, err)
+			got, err := repo.ListDefinitionsForCustomer(ctx, id)
+			require.NoError(t, err)
+			byID := func(d []domain.EntitlementDefinition) []domain.EntitlementDefinition {
+				sort.Slice(d, func(i, j int) bool { return d[i].ID < d[j].ID })
+				return d
+			}
+			assert.Equal(t, byID(want), byID(got), "customer %s", id)
 		}
 	})
 }

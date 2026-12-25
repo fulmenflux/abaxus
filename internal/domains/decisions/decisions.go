@@ -48,13 +48,28 @@ type Wallets interface {
 	Balance(ctx context.Context, customerID string) (decimal.Decimal, string, bool, error)
 }
 
-// Decide checks a request for quantity more units.
+// Decide checks a request for quantity more units. The budget and the wallet
+// are read concurrently: the call is made before each billable action, so its
+// latency is one round trip, not two.
 func Decide(ctx context.Context, b Budgets, w Wallets, customerID, metricKey string, quantity decimal.Decimal) (Decision, error) {
 	d := Decision{Allow: true, Reasons: []Reason{}}
 
-	st, err := b.For(ctx, customerID, metricKey)
-	if err != nil {
-		return d, err
+	var (
+		st             *budgets.Status
+		bal            decimal.Decimal
+		cur            string
+		exists         bool
+		budgetErr, err error
+	)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		st, budgetErr = b.For(ctx, customerID, metricKey)
+	}()
+	bal, cur, exists, err = w.Balance(ctx, customerID)
+	<-done
+	if budgetErr != nil {
+		return d, budgetErr
 	}
 	if st != nil {
 		rem := st.Limit.Sub(st.Usage)
@@ -70,7 +85,6 @@ func Decide(ctx context.Context, b Budgets, w Wallets, customerID, metricKey str
 		}
 	}
 
-	bal, cur, exists, err := w.Balance(ctx, customerID)
 	if err != nil {
 		return d, err
 	}

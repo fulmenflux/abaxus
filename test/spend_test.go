@@ -198,6 +198,16 @@ func TestBudgetsAlertsForecastAndDecisions(t *testing.T) {
 		assert.Len(t, counter.runs, 1, "one statement: the selection")
 	})
 
+	t.Run("a forecast is one statement", func(t *testing.T) {
+		pool, counter := countedPool(t, st.db)
+		f, err := budgets.NewService(pool, nil, zerologNop()).Forecast(context.Background(), cust, metric)
+		require.NoError(t, err)
+		require.NotNil(t, f.Limit, "the budget's limit is part of the forecast")
+		assert.Equal(t, "100", f.Limit.String())
+		assert.Equal(t, "85", f.UsageToDate.String())
+		assert.Len(t, counter.runs, 1, "metric type, usage and limit in one statement (three before)")
+	})
+
 	t.Run("budget status reports usage and state", func(t *testing.T) {
 		_, out := st.json(t, "GET", "/v1/budgets?customer_id="+cust, nil)
 		row := out["data"].([]any)[0].(map[string]any)

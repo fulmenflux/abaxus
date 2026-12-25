@@ -223,22 +223,23 @@ func (s *Service) For(ctx context.Context, customerID, metricKey string) (*Statu
 	return &rows[0], nil
 }
 
-// usageToDate reads this month's aggregate and the metric's aggregation type.
-func (s *Service) usageToDate(ctx context.Context, customerID, metricKey string, start time.Time) (decimal.Decimal, string, error) {
-	var agg string
-	err := s.db.QueryRow(ctx, `SELECT aggregation_type FROM metrics WHERE key = $1 AND project_id = $2`, metricKey, project(ctx)).Scan(&agg)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return decimal.Zero, "", fmt.Errorf("metric %q does not exist", metricKey)
-	}
-	if err != nil {
-		return decimal.Zero, "", err
-	}
-	var v decimal.Decimal
+// forecastInputs reads, in one statement, what a forecast needs: the
+// metric's aggregation type, this month's aggregate and the budget limit (nil
+// when the customer has no budget for the metric).
+func (s *Service) forecastInputs(ctx context.Context, customerID, metricKey string, start time.Time) (usage decimal.Decimal, agg string, limit *decimal.Decimal, err error) {
 	err = s.db.QueryRow(ctx, `
-		SELECT COALESCE(sum(agg_value), 0) FROM usage_aggregates
-		 WHERE project_id = $1 AND customer_id = $2 AND metric_key = $3 AND period_start = $4`,
-		project(ctx), customerID, metricKey, start).Scan(&v)
-	return v, agg, err
+		SELECT m.aggregation_type,
+		       COALESCE((SELECT sum(agg_value) FROM usage_aggregates
+		                  WHERE project_id = $2 AND customer_id = $3 AND metric_key = $1 AND period_start = $4), 0),
+		       (SELECT limit_value FROM budgets
+		         WHERE project_id = $2 AND customer_id = $3 AND metric_key = $1)
+		  FROM metrics m
+		 WHERE m.key = $1 AND m.project_id = $2`,
+		metricKey, project(ctx), customerID, start).Scan(&agg, &usage, &limit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return decimal.Zero, "", nil, fmt.Errorf("metric %q does not exist", metricKey)
+	}
+	return usage, agg, limit, err
 }
 
 // ErrNotForecastable means the metric's aggregation has no meaningful linear projection.
@@ -251,7 +252,7 @@ func (s *Service) Forecast(ctx context.Context, customerID, metricKey string) (F
 	start, end := monthOf(now)
 	f := Forecast{CustomerID: customerID, MetricKey: metricKey, PeriodStart: start, PeriodEnd: end, Method: "linear"}
 
-	usage, agg, err := s.usageToDate(ctx, customerID, metricKey, start)
+	usage, agg, limit, err := s.forecastInputs(ctx, customerID, metricKey, start)
 	if err != nil {
 		return f, err
 	}
@@ -279,9 +280,9 @@ func (s *Service) Forecast(ctx context.Context, customerID, metricKey string) (F
 		f.Projected = usage
 	}
 
-	if b, err := s.For(ctx, customerID, metricKey); err == nil && b != nil {
-		pct, _ := f.Projected.Div(b.Limit).Mul(decimal.NewFromInt(100)).Float64()
-		f.Limit, f.ProjectedPercent = &b.Limit, &pct
+	if limit != nil {
+		pct, _ := f.Projected.Div(*limit).Mul(decimal.NewFromInt(100)).Float64()
+		f.Limit, f.ProjectedPercent = limit, &pct
 	}
 	return f, nil
 }
