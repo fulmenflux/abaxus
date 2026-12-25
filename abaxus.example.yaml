@@ -128,7 +128,9 @@ events:
     # Env: EVENT_STORE_BACKEND
     #
     # postgres    — standard PostgreSQL (default)
-    # timescaledb — TimescaleDB with time_bucket() queries; drop-in for postgres
+    # timescaledb — TimescaleDB with time_bucket() queries; drop-in for postgres.
+    #               Same tables as postgres: events is not converted to a
+    #               hypertable, so no TimescaleDB compression applies
     # clickhouse  — ClickHouse OLAP store; requires clickhouse.dsn and the
     #               clickhouse-go/v2 driver blank-imported in your binary
     backend: postgres
