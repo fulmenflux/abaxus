@@ -74,6 +74,12 @@ services:
       INGEST_FLUSHERS: ${INGEST_FLUSHERS:-4}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       WORKER_BATCH_SIZE: ${WORKER_BATCH_SIZE:-500}
+      DATABASE_MAX_CONNS: ${DATABASE_MAX_CONNS:-20}
+      # Go runtime settings for the GC sweep (knowledge/performance step 15).
+      # Empty GOMEMLIMIT and GODEBUG mean the runtime defaults.
+      GOGC: ${GOGC:-100}
+      GOMEMLIMIT: ${GOMEMLIMIT:-}
+      GODEBUG: ${GODEBUG:-}
       PPROF_ADDR: "0.0.0.0:6060"   # bench only; never publish this port in production
     cpus: ${BENCH_CPUS:-4}
     mem_limit: 4g
