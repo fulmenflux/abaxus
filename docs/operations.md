@@ -125,3 +125,58 @@ dead-tuple bloat behind).
   pattern applies to the earlier CloudEvents-envelope cutover (checked via
   `information_schema.columns`) — neither destructive step re-runs once its
   target schema exists.
+
+## Runtime and pool sizing
+
+Measured on the bench stack (`bench/docker-compose.bench.yml`, direct mode,
+API and PostgreSQL limited to 4 CPUs each, API memory limit 4 GiB, 13th Gen
+Intel Core i9-13980HX). The figures are from that machine and that load; use
+them as a starting point and confirm with your own metrics, not as universal
+values. Raw data: `knowledge/performance/benchmarks/15-gc-and-pool/`.
+
+**Go garbage collector.** The API's live heap under ingest load is small
+(about 6 MB; the GC goal stayed under 20 MB), so with the default `GOGC=100`
+the collector runs every few megabytes of allocation: about 160 collections
+per bench run, 6 % of the API's CPU, with stop-the-world pauses under 1 ms
+(about 10 ms in total per run).
+
+| Setting | GC share of API CPU | API CPU per event, batch ingest | Notes |
+|---|---:|---:|---|
+| default (`GOGC=100`) | 5.8–6.0 % | 6.4–6.8 µs | |
+| `GOMEMLIMIT=3600MiB` | 5.5–6.0 % | 6.4–7.3 µs | no effect: the heap never comes near the limit |
+| `GOGC=200 GOMEMLIMIT=3600MiB` | 2.6–2.8 % | 5.6–5.7 µs | **recommended** |
+| `GOGC=off GOMEMLIMIT=3600MiB` | 0 % | 5.7–5.8 µs | single-event ingest 12 % slower (heap grows without bound until the limit); not recommended |
+
+Recommended: `GOGC=200`, and `GOMEMLIMIT` at about 90 % of the container's
+memory limit. The memory limit is a safety net: if the heap ever grows
+toward it, the collector runs more often instead of the process being killed.
+Both are standard Go runtime environment variables; nothing in the
+application reads them. Go sizes `GOMAXPROCS` from the container's CPU limit
+by itself.
+
+**Connection pool (`database.max_conns`, `DATABASE_MAX_CONNS`).** At 10,
+20 and 40 connections, throughput and latency were the same within run-to-run
+noise. With 10 connections, 14 of about 33,000 acquisitions had to wait, for
+55 ms in total over the run. PostgreSQL's CPU was the limit, not the pool.
+Size it as:
+
+- at least `ingest_flushers` + `worker_concurrency` + about 4 for the API and
+  the background workers (defaults: 4 + 4 + 4 = 12);
+- the sum over all replicas below PostgreSQL's `max_connections` minus a
+  reserve for administration (40 connections on a 4-CPU database neither
+  helped nor hurt; beyond what the database runs in parallel they only wait);
+- the default of 20 fits a database with 4 to 8 CPUs and one or two replicas.
+
+Watch `billing_db_pool_empty_acquires_total` and
+`billing_db_pool_acquire_seconds_total` (Prometheus `/metrics`): if waits
+grow while the database still has CPU to spare, raise the pool; if the
+database is saturated, a larger pool does not help.
+
+| Deployment | API replicas × CPUs | PostgreSQL CPUs | `max_conns` per replica | `GOGC` | `GOMEMLIMIT` |
+|---|---|---:|---:|---:|---|
+| small | 1 × 2 | 2 | 12 | 200 | 90 % of memory limit |
+| bench (measured) | 1 × 4 | 4 | 10–20 | 200 | 90 % of memory limit |
+| medium | 2 × 4 | 8 | 16 | 200 | 90 % of memory limit |
+| large | 4 × 4 | 16 | 16 | 200 | 90 % of memory limit |
+
+Only the bench row was measured; the others follow the rules above.
