@@ -7,9 +7,10 @@ documented as first-class rather than left to tribal knowledge.
 
 ## Backups
 
-PostgreSQL is the single source of truth for everything except raw event
-data when a separate analytical `EventStore` backend (TimescaleDB,
-ClickHouse) is in use — back it up like any other production database:
+PostgreSQL is the single source of truth for everything, including raw
+events with every `EventStore` backend (the ClickHouse backend keeps a
+mirror of the events, which can be refilled from PostgreSQL) — back it up
+like any other production database:
 
 - **Continuous**: WAL archiving (`archive_mode=on`) to object storage, plus
   periodic base backups (`pg_basebackup` or your managed provider's
@@ -24,10 +25,22 @@ ClickHouse) is in use — back it up like any other production database:
   corrupt those rows — it makes them permanently undecryptable. Back the key
   up with the same rigor as the database itself, in a separate secret store,
   never in the same place as a database snapshot.
-- **ClickHouse backend**: if you run the ClickHouse `EventStore` (raw event
-  data lives there, not in Postgres), it has its own backup story
-  (`clickhouse-backup` or storage-level snapshotting) — Postgres backups
-  alone do not cover raw events in that configuration.
+- **ClickHouse backend**: ClickHouse holds a mirror of the events for lists
+  and histograms; PostgreSQL backups cover the data. To refill a lost or
+  empty mirror, start the API once (it creates the table), then load the
+  events from PostgreSQL with ClickHouse's `postgresql()` table function:
+
+  ```sql
+  INSERT INTO events (project_id, subject, type, event_time, source, id, seq,
+                      specversion, subscription_id, value, received_at, properties)
+  SELECT project_id, subject, type, event_time, source, id, seq, specversion,
+         coalesce(subscription_id, ''), value, received_at, coalesce(properties, '')
+  FROM postgresql('pg-host:5432', 'abaxus', 'events', 'user', 'password');
+  ```
+
+  Rows already present are merged away (ReplacingMergeTree), so the load
+  can be repeated. Backing ClickHouse up (`clickhouse-backup` or snapshots)
+  only shortens the time to refill it.
 - **Restore drills**: an untested backup is not a backup. Restore into a
   scratch environment periodically and run `POST /v1/usage/verify` and
   `GET /v1/audit-logs/verify` against it — both are built specifically to

@@ -6,16 +6,8 @@ package eventstore
 // TimescaleDB, proving they satisfy the interface identically rather than
 // just type-checking against it.
 //
-// ClickHouse is intentionally not exercised here: NewClickhouse requires a
-// *sql.DB opened with the clickhouse-go/v2 driver, and that driver was never
-// actually added as a dependency anywhere in this codebase (no blank import,
-// no go.mod entry) — the ClickHouse backend has never been runnable, not
-// just "unmanaged by internal/migrations" as its own doc comment states.
-// Wiring a real ClickHouse driver dependency is a separate, meaningfully
-// larger task than writing this suite, so TestClickhouseConformance below is
-// a guarded skip with that reasoning spelled out, rather than a silent
-// omission.
-
+// ClickHouse runs the same suite against a real ClickHouse server, with
+// PostgreSQL as the source of truth behind it (ClickhouseStore mirrors).
 import (
 	"context"
 	"testing"
@@ -75,11 +67,8 @@ func TestTimescaleConformance(t *testing.T) {
 }
 
 func TestClickhouseConformance(t *testing.T) {
-	t.Skip("ClickHouse backend has no wired driver dependency in this module " +
-		"(no clickhouse-go/v2 in go.mod, no blank import registering it) — " +
-		"NewClickhouse cannot be constructed at all today. Wiring a real " +
-		"driver dependency is separate, larger scope than this test suite; " +
-		"tracked as a known gap rather than silently skipped without explanation.")
+	pool := startPostgresContainer(t, "postgres:16-alpine")
+	runConformanceSuite(t, NewClickhouse(startClickhouseContainer(t), NewPostgres(pool)))
 }
 
 // runConformanceSuite exercises the full EventStore contract against store.

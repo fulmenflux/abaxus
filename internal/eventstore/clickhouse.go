@@ -2,106 +2,198 @@ package eventstore
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
-	"errors"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/abaxus/abaxus-api/internal/domain"
+	"github.com/jackc/pgx/v5"
 )
 
-// ClickhouseStore is the EventStore implementation for ClickHouse.
+// ClickhouseStore keeps PostgreSQL as the source of truth and mirrors events
+// to ClickHouse for the event list and histogram.
 //
-// ClickHouse is a column-oriented OLAP database optimised for analytics and
-// high-throughput event ingestion. Key differences from the Postgres stores:
-//   - Uses ReplacingMergeTree / AggregatingMergeTree engines, so "upsert" is
-//     handled by the engine's deduplication pass rather than ON CONFLICT.
-//   - Idempotency keys and usage aggregates are still kept in Postgres
-//     (ClickhouseStore requires a companion PostgresStore injected at
-//     construction time) because transactional writes are not ClickHouse's
-//     strength.
-//   - Histogram uses toStartOfDay / toStartOfWeek / toStartOfMonth functions.
-//   - QueueDepth always returns 0 — ClickHouse is used only as a read/write
-//     analytics store, not as the internal event queue.
+// Every write goes through the embedded PostgresStore exactly as with the
+// postgres backend: idempotency keys, the events table and the usage
+// aggregates commit together in one PostgreSQL transaction, so billing, which
+// reads PostgreSQL, is unaffected by ClickHouse. The events a batch stored
+// are then inserted into ClickHouse as one block, inside that transaction,
+// before it commits. If the ClickHouse insert fails the batch fails and is
+// retried, so the mirror does not silently fall behind.
 //
-// The db field uses the standard library database/sql interface, satisfied by
-// the clickhouse-go/v2 driver (github.com/ClickHouse/clickhouse-go/v2).
+// A replay after a crash between the ClickHouse insert and the PostgreSQL
+// commit inserts the same events again. The block carries a deduplication
+// token derived from its events, and the table is a ReplacingMergeTree keyed
+// on the event identity, so the repeat is dropped at insert or merged away;
+// reads use FINAL and see one copy either way. The remaining gap: if the
+// PostgreSQL commit fails and the batch is never sent again (a producer that
+// gives up after an error), ClickHouse holds events PostgreSQL does not.
 type ClickhouseStore struct {
-	db   *sql.DB    // ClickHouse connection (clickhouse-go/v2)
-	meta EventStore // companion store for idempotency + aggregates (Postgres)
+	*PostgresStore
+	ch *sql.DB
 }
 
-// NewClickhouse returns a ClickhouseStore.
-//
-// db must be a *sql.DB opened with the clickhouse-go/v2 driver.
-// meta must be a companion PostgresStore (or compatible EventStore) that
-// handles idempotency keys and usage aggregate rows.
-func NewClickhouse(db *sql.DB, meta EventStore) *ClickhouseStore {
-	return &ClickhouseStore{db: db, meta: meta}
+// NewClickhouse returns a ClickhouseStore. ch must be opened with
+// OpenClickhouse; pg is the PostgreSQL store that holds the source of truth.
+func NewClickhouse(ch *sql.DB, pg *PostgresStore) *ClickhouseStore {
+	return &ClickhouseStore{PostgresStore: pg, ch: ch}
 }
 
-// Ingest inserts one event into the ClickHouse events table using an
-// async INSERT (fire-and-forget buffering via ClickHouse's native buffer).
-// Duplicate detection relies on the ReplacingMergeTree engine's eventual
-// deduplication; the idempotency check is done upstream in the repository
-// layer using the companion Postgres store.
-//
-// NOTE (ADR-005 migration): this repo's migrations runner only manages the
-// PostgreSQL/TimescaleDB schema (internal/migrations). Operators running the
-// ClickHouse backend must apply the equivalent DDL change to their ClickHouse
-// events table themselves: rename customer_id/metric_key/timestamp/
-// idempotency_key to subject/type/event_time/id, add source/specversion/seq
-// columns, and add project_id if not already present.
-func (s *ClickhouseStore) Ingest(ctx context.Context, evt domain.Event) (bool, error) {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO events
-		 (seq, id, source, specversion, type, subject, subscription_id, value, event_time, received_at, properties, project_id)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		evt.Seq, evt.ID, evt.Source, evt.SpecVersion, evt.Type, evt.Subject,
-		evt.Data.SubscriptionID, evt.Data.Value, evt.Time, evt.ReceivedAt, evt.Data.Properties, evt.ProjectID,
-	)
+var (
+	_ EventStore  = (*ClickhouseStore)(nil)
+	_ BatchWriter = (*ClickhouseStore)(nil)
+	_ KeyLookup   = (*ClickhouseStore)(nil)
+)
+
+// ClickHouse connection pool limits. database/sql's defaults are unlimited
+// open connections and two idle ones, which under concurrency opens and
+// closes a connection (TCP and handshake) per statement above the idle two.
+const (
+	clickhouseMaxOpen     = 8
+	clickhouseMaxIdle     = 8
+	clickhouseMaxLifetime = 30 * time.Minute
+)
+
+// OpenClickhouse opens a pooled connection from a DSN such as
+// clickhouse://user:pass@host:9000/db, checks it and creates the events
+// table if it does not exist.
+func OpenClickhouse(ctx context.Context, dsn string) (*sql.DB, error) {
+	opts, err := clickhouse.ParseDSN(dsn)
 	if err != nil {
-		return false, fmt.Errorf("clickhouse ingest: %w", err)
+		return nil, fmt.Errorf("clickhouse dsn: %w", err)
 	}
-	// ClickHouse deduplication is eventual — we report inserted=true and let
-	// the engine's ReplacingMergeTree handle duplicates asynchronously.
-	return true, nil
+	db := clickhouse.OpenDB(opts)
+	db.SetMaxOpenConns(clickhouseMaxOpen)
+	db.SetMaxIdleConns(clickhouseMaxIdle)
+	db.SetConnMaxLifetime(clickhouseMaxLifetime)
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("clickhouse ping: %w", err)
+	}
+	if err := ClickhouseSchema(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
-// UpsertAggregate delegates to the companion meta store (Postgres) because
-// ClickHouse does not support row-level transactional upserts. The analytics
-// query path reads from ClickHouse; aggregate accounting lives in Postgres.
-func (s *ClickhouseStore) UpsertAggregate(ctx context.Context, evt domain.Event, periodStart, periodEnd time.Time) error {
-	return s.meta.UpsertAggregate(ctx, evt, periodStart, periodEnd)
+// ClickhouseSchema creates the mirror table. It is idempotent.
+//
+// The sorting key starts with what the reads filter on (project, customer,
+// metric, time) and ends with the event identity (source, id), so that
+// ReplacingMergeTree collapses repeats of one event and nothing else.
+// outcome_type is extracted from the properties once, at insert, instead of
+// parsing the JSON of every row a filtered read touches. The deduplication
+// window makes a replayed block with the same token a no-op.
+func ClickhouseSchema(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS events (
+			project_id      LowCardinality(String),
+			subject         String,
+			type            LowCardinality(String),
+			event_time      DateTime64(6, 'UTC'),
+			source          LowCardinality(String),
+			id              String,
+			seq             String,
+			specversion     LowCardinality(String),
+			subscription_id String,
+			value           Decimal(38, 10),
+			received_at     DateTime64(6, 'UTC'),
+			properties      String,
+			outcome_type    LowCardinality(String) MATERIALIZED JSONExtractString(properties, 'outcome_type')
+		) ENGINE = ReplacingMergeTree
+		PARTITION BY toYYYYMM(event_time)
+		ORDER BY (project_id, subject, type, event_time, source, id)
+		SETTINGS non_replicated_deduplication_window = 10000`); err != nil {
+		return fmt.Errorf("clickhouse schema: %w", err)
+	}
+	return nil
 }
 
-// CheckIdempotency delegates to the companion meta store.
-func (s *ClickhouseStore) CheckIdempotency(ctx context.Context, projectID, keyHash string) (bool, string, error) {
-	return s.meta.CheckIdempotency(ctx, projectID, keyHash)
+// WriteBatch stores the batch in PostgreSQL inside tx, as PostgresStore does,
+// and mirrors the events it stored to ClickHouse before returning, so the
+// caller's commit follows a successful mirror.
+func (s *ClickhouseStore) WriteBatch(ctx context.Context, tx pgx.Tx, evts []domain.Event, mode WriteMode) (WriteResult, error) {
+	res, err := writeBatch(ctx, tx, evts, mode)
+	if err != nil {
+		return res, err
+	}
+	fresh := make([]domain.Event, 0, res.Inserted)
+	for i, o := range res.Outcomes {
+		if o == OutcomeNew {
+			fresh = append(fresh, evts[i])
+		}
+	}
+	if err := s.mirror(ctx, fresh); err != nil {
+		return res, err
+	}
+	return res, nil
 }
 
-// StoreIdempotencyKey delegates to the companion meta store.
-func (s *ClickhouseStore) StoreIdempotencyKey(ctx context.Context, projectID, keyHash, eventID string) error {
-	return s.meta.StoreIdempotencyKey(ctx, projectID, keyHash, eventID)
+// Ingest is the single-event path (a Kafka queue cannot join the
+// transaction). It claims the key and stores the event in PostgreSQL and
+// mirrors it before that commits. The aggregate stays the caller's concern.
+func (s *ClickhouseStore) Ingest(ctx context.Context, evt domain.Event) (bool, error) {
+	return ingestOneThen(ctx, s.db, evt, func() error { return s.mirror(ctx, []domain.Event{evt}) })
 }
 
-// DeleteExpiredIdempotencyKeys delegates to the companion meta store.
-func (s *ClickhouseStore) DeleteExpiredIdempotencyKeys(ctx context.Context, cutoff time.Time) (int64, error) {
-	return s.meta.DeleteExpiredIdempotencyKeys(ctx, cutoff)
+// mirror inserts events into ClickHouse as one block. The deduplication
+// token is a hash of the events' identities, so a replay of the same events
+// is recognised whatever order they come in.
+func (s *ClickhouseStore) mirror(ctx context.Context, evts []domain.Event) error {
+	if len(evts) == 0 {
+		return nil
+	}
+	ids := make([]string, len(evts))
+	for i := range evts {
+		e := &evts[i]
+		ids[i] = projectOrDefault(e.ProjectID) + "\x00" + e.Source + "\x00" + e.ID
+	}
+	sort.Strings(ids)
+	h := sha256.New()
+	for _, id := range ids {
+		h.Write([]byte(id))
+		h.Write([]byte{0})
+	}
+	ctx = clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{
+		"insert_deduplicate":         1,
+		"insert_deduplication_token": hex.EncodeToString(h.Sum(nil)),
+	}))
+
+	tx, err := s.ch.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("clickhouse mirror: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO events
+		(project_id, subject, type, event_time, source, id, seq, specversion, subscription_id, value, received_at, properties)`)
+	if err != nil {
+		return fmt.Errorf("clickhouse mirror: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+	for i := range evts {
+		e := &evts[i]
+		if _, err := stmt.ExecContext(ctx, projectOrDefault(e.ProjectID), e.Subject, e.Type, e.Time.UTC(), e.Source, e.ID,
+			e.Seq, e.SpecVersion, e.Data.SubscriptionID, e.Data.Value, e.ReceivedAt.UTC(), string(e.Data.Properties)); err != nil {
+			return fmt.Errorf("clickhouse mirror: append: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("clickhouse mirror: send: %w", err)
+	}
+	return nil
 }
 
-// InvalidateAggregates delegates to the companion meta store.
-func (s *ClickhouseStore) InvalidateAggregates(ctx context.Context, projectID, customerID, metricKey string, periodStart time.Time) error {
-	return s.meta.InvalidateAggregates(ctx, projectID, customerID, metricKey, periodStart)
-}
-
-// ListEvents reads from the ClickHouse events table. ClickHouse is optimised
-// for full-scan analytics queries; cursor-based pagination is implemented via
-// ORDER BY id ASC with a WHERE id > cursor filter.
+// ListEvents reads the mirror. FINAL collapses an event inserted twice by a
+// replay that the token did not catch.
 func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domain.Event, error) {
 	query := `SELECT seq, id, source, specversion, type, subject, subscription_id, value,
 	           event_time, received_at, properties
-	          FROM events WHERE 1=1`
+	          FROM events FINAL WHERE 1=1`
 	args := []any{}
 
 	if f.CustomerID != "" {
@@ -117,7 +209,7 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 		args = append(args, f.MetricKey)
 	}
 	if f.OutcomeType != "" {
-		query += ` AND JSONExtractString(properties, 'outcome_type') = ?`
+		query += ` AND outcome_type = ?`
 		args = append(args, f.OutcomeType)
 	}
 	if f.ProjectID != "" {
@@ -126,11 +218,11 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 	}
 	if f.TimestampFrom != nil {
 		query += ` AND event_time >= ?`
-		args = append(args, *f.TimestampFrom)
+		args = append(args, f.TimestampFrom.UTC())
 	}
 	if f.TimestampTo != nil {
 		query += ` AND event_time < ?`
-		args = append(args, *f.TimestampTo)
+		args = append(args, f.TimestampTo.UTC())
 	}
 	if f.Cursor != "" {
 		query += ` AND seq > ?`
@@ -139,7 +231,7 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 	query += ` ORDER BY seq ASC LIMIT ?`
 	args = append(args, f.Limit+1)
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.ch.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse list events: %w", err)
 	}
@@ -148,27 +240,29 @@ func (s *ClickhouseStore) ListEvents(ctx context.Context, f ListFilter) ([]domai
 	evts := make([]domain.Event, 0, max(f.Limit+1, 0))
 	for rows.Next() {
 		var ev domain.Event
+		var props string
 		if err := rows.Scan(&ev.Seq, &ev.ID, &ev.Source, &ev.SpecVersion, &ev.Type, &ev.Subject,
-			&ev.Data.SubscriptionID, &ev.Data.Value, &ev.Time, &ev.ReceivedAt, &ev.Data.Properties); err != nil {
+			&ev.Data.SubscriptionID, &ev.Data.Value, &ev.Time, &ev.ReceivedAt, &props); err != nil {
 			return nil, fmt.Errorf("clickhouse list events: scan row: %w", err)
+		}
+		if props != "" {
+			ev.Data.Properties = json.RawMessage(props)
 		}
 		evts = append(evts, ev)
 	}
 	return evts, rows.Err()
 }
 
-// Histogram uses ClickHouse date-truncation functions which are significantly
-// faster than standard SQL for time-series analytics over billions of rows.
+// Histogram reads the mirror, bucketing with ClickHouse's date functions.
 func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]domain.HistogramBucket, error) {
-	bucketFn := clickhouseBucketFn(f.Granularity)
 	q := fmt.Sprintf(`
-		SELECT %s(event_time)    AS bucket,
-		       count()           AS count,
-		       coalesce(sum(value), 0) AS total_value
-		FROM events
+		SELECT %s(event_time)          AS bucket,
+		       count()                 AS count,
+		       sum(value)              AS total_value
+		FROM events FINAL
 		WHERE event_time >= ? AND event_time < ?
-	`, bucketFn)
-	args := []any{f.From, f.To}
+	`, clickhouseBucketFn(f.Granularity))
+	args := []any{f.From.UTC(), f.To.UTC()}
 	if f.CustomerID != "" {
 		q += ` AND subject = ?`
 		args = append(args, f.CustomerID)
@@ -178,7 +272,7 @@ func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]d
 		args = append(args, f.MetricKey)
 	}
 	if f.OutcomeType != "" {
-		q += ` AND JSONExtractString(properties, 'outcome_type') = ?`
+		q += ` AND outcome_type = ?`
 		args = append(args, f.OutcomeType)
 	}
 	if f.ProjectID != "" {
@@ -187,7 +281,7 @@ func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]d
 	}
 	q += ` GROUP BY bucket ORDER BY bucket ASC`
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.ch.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("clickhouse histogram: %w", err)
 	}
@@ -197,21 +291,16 @@ func (s *ClickhouseStore) Histogram(ctx context.Context, f HistogramFilter) ([]d
 	for rows.Next() {
 		var b domain.HistogramBucket
 		var bucket time.Time
-		if err := rows.Scan(&bucket, &b.Count, &b.TotalValue); err != nil {
+		var count uint64
+		if err := rows.Scan(&bucket, &count, &b.TotalValue); err != nil {
 			return nil, fmt.Errorf("clickhouse histogram: scan row: %w", err)
 		}
+		b.Count = int64(count)
 		b.Date = bucket.Format("2006-01-02")
 		buckets = append(buckets, b)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return buckets, nil
+	return buckets, rows.Err()
 }
-
-// QueueDepth always returns 0 for ClickHouse — the internal event queue is
-// maintained in Postgres, not in ClickHouse.
-func (s *ClickhouseStore) QueueDepth(_ context.Context) int64 { return 0 }
 
 // clickhouseBucketFn maps the API granularity to a ClickHouse date function.
 func clickhouseBucketFn(granularity string) string {
@@ -224,7 +313,3 @@ func clickhouseBucketFn(granularity string) string {
 		return "toStartOfDay"
 	}
 }
-
-// ErrClickhouseNotAvailable is returned when the ClickHouse connection is
-// unavailable and no operation can be performed.
-var ErrClickhouseNotAvailable = errors.New("eventstore: clickhouse connection not available")

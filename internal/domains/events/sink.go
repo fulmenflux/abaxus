@@ -16,8 +16,8 @@ import (
 //     (default when the queue and the store share a Postgres database): the
 //     producer is acknowledged after the events are stored AND counted, and is
 //     told definitively whether each one was new, a duplicate or a conflict.
-//   - queueSink publishes them to the queue for the worker (Kafka transport,
-//     ClickHouse store): the producer is acknowledged once they are durably
+//   - queueSink publishes them to the queue for the worker (Kafka
+//     transport): the producer is acknowledged once they are durably
 //     queued, and duplicates are decided later by the worker.
 type sink interface {
 	submit(ctx context.Context, evts []domain.Event) ([]sinkOutcome, error)

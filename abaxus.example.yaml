@@ -131,8 +131,10 @@ events:
     # timescaledb — TimescaleDB with time_bucket() queries; drop-in for postgres.
     #               Same tables as postgres: events is not converted to a
     #               hypertable, so no TimescaleDB compression applies
-    # clickhouse  — ClickHouse OLAP store; requires clickhouse.dsn and the
-    #               clickhouse-go/v2 driver blank-imported in your binary
+    # clickhouse  — postgres plus a ClickHouse mirror of the events, which the
+    #               event list and histogram read; PostgreSQL stays the source
+    #               of truth (see docs/ingest.md). Requires clickhouse.dsn; the
+    #               events table is created at start-up
     backend: postgres
 
     clickhouse:
@@ -140,9 +142,8 @@ events:
       # Env: CLICKHOUSE_DSN
       dsn: "clickhouse://default:@localhost:9000/abaxus"
 
-      # Companion store for idempotency keys and usage aggregates.
-      # ClickHouse is not suited for transactional writes, so a Postgres-family
-      # store handles those operations.
+      # Accepted for compatibility; no effect. Keys, events and aggregates are
+      # always written to PostgreSQL.
       # Env: CLICKHOUSE_META_BACKEND
       # Accepted: postgres | timescaledb
       meta_backend: postgres
