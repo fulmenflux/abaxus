@@ -45,6 +45,11 @@ func TestDetachInputsReleasesTheBody(t *testing.T) {
 		runtime.KeepAlive(body)
 		body = nil //nolint:ineffassign,wastedassign // drop the last reference before measuring
 		var m runtime.MemStats
+		// Two collections: the first moves sync.Pool contents (the decoder
+		// pools buffers that can hold a copy of the body) to the victim cache,
+		// the second frees them. With one, a pooled copy of an earlier body
+		// was counted as retained by the kept string about one run in ten.
+		runtime.GC()
 		runtime.GC()
 		runtime.ReadMemStats(&m)
 		require.Equal(t, "api_calls", kept) // kept is live across the measurement
