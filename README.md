@@ -131,4 +131,4 @@ go test ./... -race
 
 ## License
 
-[Elastic License 2.0](LICENSE). Free to self-host, modify, and use commercially within your own organization. The one restriction: you may not offer ABAXUS to third parties as a hosted or managed service. See [ARCHITECTURE.md](ARCHITECTURE.md#6-open-core-boundary-what-ships-where) for the open-core split between the OSS core and the commercial control plane.
+[GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0). You may self-host, modify, and use ABAXUS commercially, including as a hosted service. If you modify it and let users interact with it over a network, you must offer those users the source code of your modified version under the same license. See [ARCHITECTURE.md](ARCHITECTURE.md#6-open-core-boundary-what-ships-where) for the open-core split between the OSS core and the commercial control plane.
