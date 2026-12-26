@@ -245,7 +245,7 @@ Section numbers refer to the existing README. **Keep** unless noted.
 
 ## 6. Open-core boundary (what ships where)
 
-**OSS core (licensed [Elastic License 2.0](LICENSE) — source-available, free to self-host and modify, but blocks resale as a competing hosted/managed service):**
+**OSS core (licensed [AGPL-3.0](LICENSE) — open source, free to self-host, modify and host; anyone who offers a modified version over a network must publish their changes under AGPL-3.0):**
 metrics, versioned plans, customers, subscriptions, ingestion (REST/CloudEvents/OTLP/Kafka), eventual + exact usage, **verify/drift**, pricing, invoicing (single/bulk), **payments (Stripe/Adyen/Worldpay)**, entitlements, versioning/amendments, webhooks, **append-only hash-chained audit**, usage export, Prometheus, single binary + Helm.
 
 **Commercial control plane (separate product, cross-platform via the Usage Ledger Interface):**
