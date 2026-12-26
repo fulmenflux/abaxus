@@ -129,6 +129,12 @@ go vet ./...
 go test ./... -race
 ```
 
+## Contributing
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: your first pull request needs a signed [Contributor License Agreement](CLA.md), which the CLA bot asks for on the pull request.
+
 ## License
 
 [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0). You may self-host, modify, and use ABAXUS commercially, including as a hosted service. If you modify it and let users interact with it over a network, you must offer those users the source code of your modified version under the same license. See [ARCHITECTURE.md](ARCHITECTURE.md#6-open-core-boundary-what-ships-where) for the open-core split between the OSS core and the commercial control plane.
+
+The license covers the code, not the ABAXUS name or logo. See [TRADEMARKS.md](TRADEMARKS.md).
