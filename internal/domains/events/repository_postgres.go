@@ -36,7 +36,7 @@ func (r *eventRepository) LookupKeys(ctx context.Context, refs []eventstore.KeyR
 	if kl, ok := r.store.(eventstore.KeyLookup); ok {
 		return kl.LookupKeys(ctx, refs)
 	}
-	// Stores without a set-based lookup (ClickHouse) answer per event.
+	// Stores without a set-based lookup answer per event.
 	out := make(map[eventstore.KeyRef]eventstore.KeyInfo, len(refs))
 	for _, ref := range refs {
 		found, id, err := r.store.CheckIdempotency(ctx, ref.ProjectID, eventstore.KeyHash(ref.Source, ref.ID))

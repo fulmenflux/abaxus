@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"flag"
 	"fmt"
 	"math"
@@ -126,26 +125,16 @@ func main() {
 		evtStore = eventstore.NewTimescale(pool)
 		logger.Info().Msg("using timescaledb event store")
 	case "clickhouse":
-		// ClickHouse requires a companion Postgres store for idempotency/aggregates.
-		// The clickhouse-go/v2 driver must be registered via a blank import in a
-		// separate plugin file:  _ "github.com/ClickHouse/clickhouse-go/v2/driver"
-		chDB, chErr := sql.Open("clickhouse", cfg.Events.Store.Clickhouse.DSN)
+		// PostgreSQL stays the source of truth (keys, events, aggregates);
+		// ClickHouse mirrors the events for the event list and histogram.
+		chDB, chErr := eventstore.OpenClickhouse(ctx, cfg.Events.Store.Clickhouse.DSN)
 		if chErr != nil {
 			logger.Fatal().Err(chErr).Msg("clickhouse open failed")
 		}
-		if chErr = chDB.PingContext(ctx); chErr != nil {
-			logger.Fatal().Err(chErr).Msg("clickhouse ping failed")
-		}
-		var metaStore eventstore.EventStore
-		switch cfg.Events.Store.Clickhouse.MetaBackend {
-		case "timescaledb":
-			metaStore = eventstore.NewTimescale(pool)
-		default:
-			metaStore = eventstore.NewPostgres(pool)
-		}
-		evtStore = eventstore.NewClickhouse(chDB, metaStore)
+		defer func() { _ = chDB.Close() }()
+		evtStore = eventstore.NewClickhouse(chDB, eventstore.NewPostgres(pool))
 		logger.Info().Str("dsn_host", sanitizeDSN(cfg.Events.Store.Clickhouse.DSN)).
-			Msg("using clickhouse event store")
+			Msg("using clickhouse event store (PostgreSQL source of truth, ClickHouse mirror)")
 	default:
 		evtStore = eventstore.NewPostgres(pool)
 		logger.Info().Msg("using postgres event store")
@@ -214,7 +203,7 @@ func main() {
 		if pc.Has(config.RoleSink) {
 			bw, ok := evtStore.(eventstore.BatchWriter)
 			if !ok {
-				logger.Fatal().Msg("pipeline sink needs a PostgreSQL or TimescaleDB event store")
+				logger.Fatal().Msg("pipeline sink needs an event store that writes inside a PostgreSQL transaction")
 			}
 			pipelineSink = pipeline.NewSink(pool, bw, pc, topics, logger)
 		}

@@ -191,9 +191,10 @@ type ClickhouseConfig struct {
 	// DSN is the ClickHouse connection string, e.g.
 	// "clickhouse://user:pass@host:9000/db".
 	DSN string `yaml:"dsn"`
-	// MetaBackend selects the companion store for idempotency keys and
-	// aggregates that ClickHouse cannot manage transactionally.
-	// Accepted values: "postgres" | "timescaledb". Defaults to "postgres".
+	// MetaBackend is accepted for compatibility and has no effect: with the
+	// clickhouse backend, PostgreSQL holds keys, events and aggregates (the
+	// source of truth) and ClickHouse mirrors the events, whichever value
+	// is set. Accepted values: "postgres" | "timescaledb".
 	MetaBackend string `yaml:"meta_backend"`
 }
 
@@ -202,7 +203,8 @@ type StoreConfig struct {
 	// Backend selects the implementation:
 	//   "postgres"    — standard PostgreSQL (default)
 	//   "timescaledb" — TimescaleDB with time_bucket queries
-	//   "clickhouse"  — ClickHouse analytics store (requires Clickhouse.DSN)
+	//   "clickhouse"  — PostgreSQL plus a ClickHouse mirror of the events for
+	//                   lists and histograms (requires Clickhouse.DSN)
 	Backend    string           `yaml:"backend"`
 	Clickhouse ClickhouseConfig `yaml:"clickhouse"`
 }
@@ -300,7 +302,7 @@ type EventsConfig struct {
 	// IngestMode is "auto" (default), "direct" or "queued". Direct mode stores
 	// and counts events inside the request with group commit and answers
 	// duplicate/conflict definitively. Queued mode publishes to the queue and
-	// lets the worker count them (required for Kafka transport or ClickHouse).
+	// lets the worker count them (required for Kafka transport).
 	// Log mode writes to the raw-events log and answers once it is durable
 	// (tier M; needs events.pipeline).
 	IngestMode string `yaml:"ingest_mode"`

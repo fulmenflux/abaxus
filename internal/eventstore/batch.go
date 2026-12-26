@@ -468,6 +468,14 @@ func (s *PostgresStore) LookupKeys(ctx context.Context, refs []KeyRef) (map[KeyR
 func ingestOne(ctx context.Context, db interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }, evt domain.Event) (bool, error) {
+	return ingestOneThen(ctx, db, evt, nil)
+}
+
+// ingestOneThen is ingestOne with a step run after the event is stored and
+// before the transaction commits; a failing step rolls the event back.
+func ingestOneThen(ctx context.Context, db interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+}, evt domain.Event, beforeCommit func() error) (bool, error) {
 	tx, err := db.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -490,6 +498,11 @@ func ingestOne(ctx context.Context, db interface {
 		evt.Seq, evt.ID, evt.Source, evt.SpecVersion, evt.Type, evt.Subject,
 		evt.Data.SubscriptionID, evt.Data.Value, evt.Time, evt.ReceivedAt, evt.Data.Properties, evt.ProjectID); err != nil {
 		return false, err
+	}
+	if beforeCommit != nil {
+		if err := beforeCommit(); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
